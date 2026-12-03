@@ -1,6 +1,6 @@
 /** ISO 216 A and B series (trim, mm). Either orientation matches. */
 
-export type PaperId = 'A0' | 'A1' | 'A2' | 'A3' | 'A4' | 'A5' | 'A6' | 'B0' | 'B1' | 'B2' | 'B3' | 'B4' | 'B5' | 'B6';
+export type PaperId = `${'A' | 'B'}${0|1|2|3|4|5|6|7|8|9|10}` | `ANSI ${'A'|'B'|'C'|'D'|'E'}`;
 export type Ppi = 72 | 150 | 300;
 
 export interface PaperSize {
@@ -24,6 +24,13 @@ export const PAPERS: PaperSize[] = [
   { id: 'B4', w: 250, h: 353 },
   { id: 'B5', w: 176, h: 250 },
   { id: 'B6', w: 125, h: 176 },
+  { id: 'A7', w: 74, h: 105 }, { id: 'A8', w: 52, h: 74 },
+  { id: 'A9', w: 37, h: 52 }, { id: 'A10', w: 26, h: 37 },
+  { id: 'B7', w: 88, h: 125 }, { id: 'B8', w: 62, h: 88 },
+  { id: 'B9', w: 44, h: 62 }, { id: 'B10', w: 31, h: 44 },
+  { id: 'ANSI A', w: 215.9, h: 279.4 }, { id: 'ANSI B', w: 279.4, h: 431.8 },
+  { id: 'ANSI C', w: 431.8, h: 558.8 }, { id: 'ANSI D', w: 558.8, h: 863.6 },
+  { id: 'ANSI E', w: 863.6, h: 1117.6 },
 ];
 
 const PT_PER_MM = 72 / 25.4;
@@ -70,6 +77,8 @@ export function recommendPpi(wMm: number, hMm: number): { ppi: Ppi; kind: PpiKin
 }
 
 export interface PageMeasure {
+  id: string;
+  bleedMm: number[] | null;
   name: string;
   wMm: number;
   hMm: number;

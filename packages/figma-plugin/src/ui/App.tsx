@@ -7,7 +7,7 @@ import { downloadBytes, zipStore } from './zip';
 import { formatMm, PAPERS, paperById, recommendPpi, type PageMeasure, type Ppi } from '../paper';
 import mark from './mark.png';
 
-const SITE = 'https://www.davidflow.com';
+import { RELEASES, SITE } from '../links';
 
 const SERVER = 'http://localhost:7531';
 
@@ -37,6 +37,7 @@ interface ConvertResult {
 
 interface Settings {
   options: BuildOptions;
+  unit: 'mm' | 'in';
   bleedValue: number;
   neutralsToK: boolean;
   autoMethod: AutoMethod;
@@ -53,6 +54,7 @@ type PluginMessage =
 
 const DEFAULTS: Settings = {
   options: { colorMode: 'CMYK', trimboxFromSlice: true, bleedMm: null, paperFormat: 'auto', ppi: 300, embedImages: true },
+  unit: 'mm',
   bleedValue: 3,
   neutralsToK: true,
   autoMethod: 'closest',
@@ -67,9 +69,9 @@ const VISIBLE_DE = 5;
 
 const proofKey = (c: CMYK, hex: string) => `${c.join(',')}|${hex}`;
 const post = (pluginMessage: unknown) => parent.postMessage({ pluginMessage }, '*');
-const openSite = (event: { preventDefault(): void }) => {
+const openSite = (event: { preventDefault(): void; currentTarget: HTMLAnchorElement }) => {
   event.preventDefault();
-  post({ type: 'open-site', url: SITE });
+  post({ type: 'open-site', url: event.currentTarget.href.replace(/\/$/, '') });
 };
 
 let sessionToken = '';
@@ -92,6 +94,8 @@ async function api<T>(route: string, body: unknown): Promise<T> {
 }
 
 export function App() {
+  const [newPaper, setNewPaper] = useState('A4');
+  const [landscape, setLandscape] = useState(false);
   const [online, setOnline] = useState(false);
   const [selection, setSelection] = useState<{ count: number; names: string[]; pages: PageMeasure[] }>({ count: 0, names: [], pages: [] });
   const [settings, setSettings] = useState<Settings>(DEFAULTS);
@@ -114,6 +118,12 @@ export function App() {
 
   const page = selection.pages[0];
   const detected = page?.paper ?? null;
+  const trimPageId = options.trimboxFromSlice && page?.fromTrim ? page.id : null;
+  useEffect(() => {
+    if (trimPageId) setSettings(s => s.options.bleedMm === null ? s : {
+      ...s, options: { ...s.options, bleedMm: null },
+    });
+  }, [trimPageId]);
   const activePaper = options.paperFormat === 'auto' ? paperById(detected ?? '') : paperById(options.paperFormat);
   const measureW = activePaper?.w ?? page?.wMm ?? 210;
   const measureH = activePaper?.h ?? page?.hMm ?? 297;
@@ -183,7 +193,7 @@ export function App() {
       if (msg.type === 'selection') setSelection(msg);
       else if (msg.type === 'settings') {
         const s = msg.settings ?? {};
-        setSettings({ ...DEFAULTS, ...s, options: { ...DEFAULTS.options, ...s.options }, locale: s.locale === 'sr' ? 'sr' : s.locale === 'en' ? 'en' : DEFAULTS.locale });
+        setSettings({ ...DEFAULTS, ...s, options: { ...DEFAULTS.options, ...s.options, trimboxFromSlice: true }, locale: s.locale === 'sr' ? 'sr' : s.locale === 'en' ? 'en' : DEFAULTS.locale });
         setLoaded(true);
       } else if (msg.type === 'error') {
         append(`${t(settingsRef.current.locale, 'error')}: ${msg.message}`);
@@ -341,7 +351,13 @@ export function App() {
 
   const status = (
     <>
-    <header className="brand"><img className="brand-mark" src={mark} alt="" /><div><strong>Manifest</strong><small>FIGMA → ILLUSTRATOR</small></div><a className="brand-by" href={SITE} target="_blank" rel="noreferrer" onClick={openSite}>by @davidflow.com</a></header>
+    <header className="brand">
+      <img className="brand-mark" src={mark} alt="" />
+      <div className="brand-title"><strong>Manifest</strong><span> | Figma to Illustrator</span></div>
+      <a className="extension-link" href={RELEASES} target="_blank" rel="noreferrer" onClick={openSite}>
+        {locale === 'sr' ? 'Preuzmi ekstenziju' : 'Get extension'} ↗
+      </a>
+    </header>
     <div className="top">
       <div className={`status ${online ? 'on' : 'off'}`}>{online ? tr('online') : tr('offline')}</div>
       <label className="lang">
@@ -352,7 +368,16 @@ export function App() {
         </select>
       </label>
     </div>
-    <div className="steps"><span className={!pending ? 'active' : ''}>01 {locale === 'sr' ? 'Priprema' : 'Prepare'}</span><i/><span className={pending ? 'active' : ''}>02 {locale === 'sr' ? 'Pregled i prenos' : 'Review & transfer'}</span></div>
+    <ol className="steps" aria-label={locale === 'sr' ? 'Koraci izvoza' : 'Export steps'}>
+      <li aria-current={!pending ? 'step' : undefined}>
+        <span className="step-number" aria-hidden="true">{pending ? '✓' : '1'}</span>
+        {locale === 'sr' ? 'Priprema' : 'Prepare'}
+      </li>
+      <li aria-current={pending ? 'step' : undefined}>
+        <span className="step-number" aria-hidden="true">2</span>
+        {locale === 'sr' ? 'Pregled i prenos' : 'Review & transfer'}
+      </li>
+    </ol>
     </>
   );
   const credit = (
@@ -420,17 +445,21 @@ export function App() {
               {colors.map((c) => {
                 const eff = effective(c.hex);
                 const proof = proofs[proofKey(eff.cmyk, c.hex)];
+                const [cyan, magenta, yellow, black] = eff.cmyk;
+                const blackOnly = (eff.manual || !!autos[c.hex]) && !eff.spot && black > 0 && cyan === 0 && magenta === 0 && yellow === 0;
+                const shade = Math.round(255 * (1 - black / 100));
+                const inkLabel = `${tr('blackInkOnly')} · K ${black}%`;
                 return (
                   <div className="color" key={c.hex}>
-                    <div className="swatches" title={tr('figmaToProof')}>
+                    <div className="swatches" title={blackOnly ? inkLabel : tr('figmaToProof')}>
                       <span className="chip" style={{ background: c.hex }} />
                       <span className="arrow">→</span>
-                      <span className="chip" style={{ background: proof?.proof ?? 'transparent' }} />
+                      <span className="chip" style={{ background: blackOnly ? `rgb(${shade}, ${shade}, ${shade})` : proof?.proof ?? 'transparent' }} />
                     </div>
                     <div className="info">
                       <div className="hex">
                         {c.hex} <span className="muted">×{c.count}</span>{' '}
-                        {proof && (
+                        {proof && !blackOnly && (
                           <span
                             className={proof.de > VISIBLE_DE ? 'warn' : 'muted'}
                             title={proof.de > VISIBLE_DE ? tr('outOfGamut') : tr('deltaHint')}
@@ -439,6 +468,9 @@ export function App() {
                           </span>
                         )}
                       </div>
+                      {blackOnly && (
+                        <small className="muted">{inkLabel}</small>
+                      )}
                       <input
                         className="name"
                         placeholder={c.names[0] ?? c.hex}
@@ -476,12 +508,37 @@ export function App() {
     );
   }
 
+  const unit = settings.unit;
+  const factor = unit === 'in' ? 25.4 : 1;
+  const display = (mm: number) => Number((mm / factor).toFixed(unit === 'in' ? 4 : 2));
+  const presets = ['ISO A', 'ISO B', 'ANSI'].map(group => (
+    <optgroup key={group} label={group}>
+      {PAPERS.filter(p => group === 'ANSI' ? p.id.startsWith('ANSI') : p.id[0] === group.slice(-1) && !p.id.startsWith('ANSI')).map(p =>
+        <option key={p.id} value={p.id}>{p.id}{p.id === 'ANSI A' ? ' (Letter)' : p.id === 'ANSI B' ? ' (Tabloid)' : ''} · {display(p.w)} × {display(p.h)} {unit}</option>)}
+    </optgroup>
+  ));
+  const unitPicker = <select aria-label={locale === 'sr' ? 'Jedinica' : 'Unit'} value={unit} onChange={e => update({ unit: e.target.value === 'in' ? 'in' : 'mm' })}><option>mm</option><option>in</option></select>;
   const manualBleed = options.bleedMm !== null;
+  const sides = trimPageId ? page?.bleedMm?.map(mm => display(mm).toLocaleString(locale, { maximumFractionDigits: 4 })) : null;
+  const asymmetric = sides?.some(side => side !== sides[0]);
+  const bleedLabel = sides
+    ? `${locale === 'sr' ? 'Iz Trimbox-a' : 'From Trimbox'} · ${asymmetric ? sides.join(' / ') : sides[0]} ${unit}`
+    : page && !page.fromTrim ? (locale === 'sr' ? 'Bez Trimbox-a · 0' : 'No Trimbox · 0') + ' ' + unit : tr('bleedFromFigma');
   return (
     <div className="app">
       {status}
 
-      <div className="selection-card"><span className="eyebrow">{locale === 'sr' ? 'SELEKCIJA' : 'YOUR SELECTION'}</span><strong>{selection.count ? `${selection.count} ${locale === 'sr' ? 'frame-ova spremno' : 'frames ready'}` : locale === 'sr' ? 'Izaberi frame u Figmi' : 'Select a frame in Figma'}</strong><span title={selection.names.join(', ')}>{selection.names.join(' · ') || (locale === 'sr' ? 'Pripremi dizajn za sledeći korak.' : 'Bring your design into its next chapter.')}</span></div>
+      <details className="print-create">
+        <summary>{locale === 'sr' ? 'Novi frejm za štampu' : 'New print frame'}</summary>
+        <div className="print-fields">
+          <label>{tr('format')}<select value={newPaper} onChange={e => setNewPaper(e.target.value)}>{presets}</select></label>
+          <label>{locale === 'sr' ? 'Orijentacija' : 'Orientation'}<select value={landscape ? 'h' : 'v'} onChange={e => setLandscape(e.target.value === 'h')}><option value="v">{locale === 'sr' ? 'Uspravno' : 'Portrait'}</option><option value="h">{locale === 'sr' ? 'Položeno' : 'Landscape'}</option></select></label>
+          <div className="row"><span>{tr('bleed')}</span><span className="row"><input aria-label="Bleed" className="mm" type="number" min={0} max={100 / factor} step="any" value={display(settings.bleedValue)} onChange={e => update({ bleedValue: Math.min(100, Math.max(0, Number(e.target.value) * factor)) })}/>{unitPicker}</span></div>
+          <button disabled={!loaded} onClick={() => { setOption({ trimboxFromSlice: true, bleedMm: null, paperFormat: 'auto' }); post({ type: 'create-frame', paper: newPaper, landscape, bleed: settings.bleedValue }); }}>{locale === 'sr' ? 'Dodaj frejm' : 'Add frame'}</button>
+        </div>
+      </details>
+
+      <div className="selection-card"><span className="eyebrow">{locale === 'sr' ? 'SELEKCIJA' : 'YOUR SELECTION'}</span><strong>{selection.count ? `${selection.count} ${locale === 'sr' ? 'frame-ova spremno' : 'frames ready'}` : locale === 'sr' ? 'Izaberi frame u Figmi' : 'Select a frame in Figma'}</strong><span title={selection.names.join(', ')}>{selection.names.join(' · ') || (locale === 'sr' ? 'Izaberi postojeći frejm ili dodaj novi iznad.' : 'Select an existing frame or add one above.')}</span></div>
 
       <label>
         {tr('colorMode')}
@@ -490,15 +547,11 @@ export function App() {
           <option value="RGB">{tr('rgb')}</option>
         </select>
       </label>
-      <label className="check">
-        <input type="checkbox" checked={options.trimboxFromSlice} onChange={(e) => setOption({ trimboxFromSlice: e.target.checked })} />
-        {tr('trimFromSlice')}
-      </label>
       <label>
         {tr('bleed')}
         <span className="row">
           <select value={manualBleed ? 'manual' : 'auto'} onChange={(e) => setOption({ bleedMm: e.target.value === 'manual' ? settings.bleedValue : null })}>
-            <option value="auto">{tr('bleedFromFigma')}</option>
+            <option value="auto">{bleedLabel}</option>
             <option value="manual">{tr('bleedManual')}</option>
           </select>
           {manualBleed && (
@@ -507,19 +560,27 @@ export function App() {
                 className="mm"
                 type="number"
                 min={0}
-                max={100}
-                step={0.5}
-                value={options.bleedMm ?? 0}
+                max={100 / factor}
+                step="any"
+                value={display(options.bleedMm ?? 0)}
                 onChange={(e) => {
-                  const mm = Math.max(0, Number(e.target.value) || 0);
+                  const mm = Math.min(100, Math.max(0, Number(e.target.value) * factor || 0));
                   setSettings((s) => ({ ...s, bleedValue: mm, options: { ...s.options, bleedMm: mm } }));
                 }}
               />
-              mm
             </>
           )}
+          {unitPicker}
         </span>
       </label>
+
+      {!manualBleed && sides && (selection.count > 1 || asymmetric) && (
+        <div className="hint">
+          {selection.count > 1 && (locale === 'sr' ? 'Bleed dokumenta određuje prvi frejm. ' : 'The first frame sets the document bleed. ')}
+          {asymmetric &&
+            (locale === 'sr' ? 'Gore / desno / dole / levo' : 'Top / right / bottom / left')}
+        </div>
+      )}
 
       <label>
         {tr('format')}
@@ -535,20 +596,7 @@ export function App() {
         >
           <option value="auto">{tr('formatAuto')}</option>
           <option value="custom">{tr('formatCustom')}</option>
-          <optgroup label={tr('seriesA')}>
-            {PAPERS.filter((p) => p.id.startsWith('A')).map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.id} · {p.w} × {p.h} mm
-              </option>
-            ))}
-          </optgroup>
-          <optgroup label={tr('seriesB')}>
-            {PAPERS.filter((p) => p.id.startsWith('B')).map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.id} · {p.w} × {p.h} mm
-              </option>
-            ))}
-          </optgroup>
+          {presets}
         </select>
       </label>
       <div className="hint">{formatHint}</div>
@@ -577,6 +625,10 @@ export function App() {
         </div>
       </div>
 
+      <label className="check">
+        <input type="checkbox" checked={!!options.outlineText} onChange={(e) => setOption({ outlineText: e.target.checked })} />
+        {locale === 'sr' ? 'Pretvori tekst u vektorske konture' : 'Convert text to outlines'}
+      </label>
       <label className="check">
         <input type="checkbox" checked={options.embedImages} onChange={(e) => setOption({ embedImages: e.target.checked })} />
         {tr('embedImages')}

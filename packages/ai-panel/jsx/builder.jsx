@@ -233,11 +233,58 @@ var F2A = (function () {
     }
   }
 
+  function fitLinearStops(stops, start, span) {
+    function sample(at, position) {
+      var right = 0;
+      while (right < stops.length - 1 && stops[right].position < at) right++;
+      var b = stops[right], a = stops[Math.max(0, right - 1)];
+      var mix = b.position === a.position ? 1 : Math.max(0, Math.min(1, (at - a.position) / (b.position - a.position)));
+      function lerp(x, y) { return x + (y - x) * mix; }
+      var s = { position: position, opacity: lerp(a.opacity, b.opacity), color: {
+        r: lerp(a.color.r, b.color.r), g: lerp(a.color.g, b.color.g), b: lerp(a.color.b, b.color.b) } };
+      if (a.cmyk && b.cmyk) {
+        s.cmyk = [];
+        for (var c = 0; c < 4; c++) s.cmyk.push(lerp(a.cmyk[c], b.cmyk[c]));
+      }
+      return s;
+    }
+    var result = [sample(start, 0)];
+    for (var i = 0; i < stops.length; i++) {
+      var s = stops[i], pos = (s.position - start) / span;
+      if (pos > EPS && pos < 1 - EPS) result.push({ position: pos, opacity: s.opacity, color: s.color, cmyk: s.cmyk });
+    }
+    result.push(sample(start + span, 1));
+    return result;
+  }
+
   function setGradientFill(item, paint) {
     var stops = paint.stops || [];
     if (stops.length < 2) {
       setFill(item, stops[0] ? { type: 'solid', color: stops[0].color, opacity: stops[0].opacity, cmyk: stops[0].cmyk } : null);
       return;
+    }
+    var x0 = X(paint.from[0]), y0 = Y(paint.from[1]);
+    var x1 = X(paint.to[0]), y1 = Y(paint.to[1]);
+    var ddx = x1 - x0, ddy = y1 - y0;
+    var len = Math.sqrt(ddx * ddx + ddy * ddy);
+    if (len < EPS) len = 1;
+    var angle = (Math.atan2(ddy, ddx) * 180) / Math.PI;
+    var linear = paint.type !== 'radial';
+    // Illustrator ignores GradientColor.angle and always paints left to right across the object.
+    // Turn the object so that direction is horizontal, apply the fill, then turn it back with the fill.
+    var turned = false;
+    if (linear && Math.abs(angle) > 0.05) {
+      try {
+        item.rotate(-angle, true, true, true, true, Transformation.DOCUMENTORIGIN);
+        turned = true;
+      } catch (eTurn) {}
+    }
+    if (linear) {
+      var box = item.geometricBounds;
+      var theta = turned ? -angle * Math.PI / 180 : 0;
+      var startX = x0 * Math.cos(theta) - y0 * Math.sin(theta);
+      var span = box[2] - box[0];
+      if (span > EPS) stops = fitLinearStops(stops, (box[0] - startX) / len, span / len);
     }
     var gr = doc.gradients.add();
     gr.type = paint.type === 'radial' ? GradientType.RADIAL : GradientType.LINEAR;
@@ -254,22 +301,6 @@ var F2A = (function () {
       } catch (e) {}
     }
     while (gr.gradientStops.length > stops.length) gr.gradientStops[gr.gradientStops.length - 1].remove();
-    var x0 = X(paint.from[0]), y0 = Y(paint.from[1]);
-    var x1 = X(paint.to[0]), y1 = Y(paint.to[1]);
-    var ddx = x1 - x0, ddy = y1 - y0;
-    var len = Math.sqrt(ddx * ddx + ddy * ddy);
-    if (len < EPS) len = 1;
-    var angle = (Math.atan2(ddy, ddx) * 180) / Math.PI;
-    var linear = paint.type !== 'radial';
-    // Illustrator ignores GradientColor.angle and always paints left to right across the object.
-    // Turn the object so that direction is horizontal, apply the fill, then turn it back with the fill.
-    var turned = false;
-    if (linear && Math.abs(angle) > 0.05) {
-      try {
-        item.rotate(-angle, true, true, true, true, Transformation.CENTER);
-        turned = true;
-      } catch (eTurn) {}
-    }
     var gc = new GradientColor();
     gc.gradient = gr;
     if (!linear) {
@@ -284,7 +315,7 @@ var F2A = (function () {
     }
     if (turned) {
       try {
-        item.rotate(angle, true, true, true, true, Transformation.CENTER);
+        item.rotate(angle, true, true, true, true, Transformation.DOCUMENTORIGIN);
       } catch (eBack) {}
     }
   }
@@ -383,7 +414,12 @@ var F2A = (function () {
     var solidFills = solids(fills);
     var gradientFills = grads(fills);
     var stroke = strokes.length ? strokes[strokes.length - 1] : null;
-    if (strokes.length > 1) warn(name + ': only the top stroke is transferred');
+    if (strokes.length > 1) {
+      var stack = container.groupItems.add();
+      if (fills.length) paintedShape(stack, shape, fills, [], name);
+      for (var si = 0; si < strokes.length; si++) paintedShape(stack, shape, [], [strokes[si]], name);
+      return stack;
+    }
     // A line has no interior. Inside/outside would clip the stroke away (menu rules).
     if (stroke && stroke.align !== 'CENTER' && shapeIsOpen(shape)) {
       stroke = { paint: stroke.paint, weight: stroke.weight, align: 'CENTER', cap: stroke.cap, join: stroke.join, miterLimit: stroke.miterLimit, dashes: stroke.dashes };
@@ -405,24 +441,12 @@ var F2A = (function () {
       return item;
     }
 
-    // Stroke and no fill: do not build an empty clip group. Illustrator refuses to
-    // clip a one-item group, and a path left with clipping=true blanks every mask above it.
-    if (!hasImage(fills) && solidFills.length + gradientFills.length === 0 && stroke && stroke.align !== 'CENTER') {
-      var strokeOnly = container.groupItems.add();
-      strokeOnly.name = name;
-      var lineOnly = drawShape(strokeOnly, shape);
-      applyFill(lineOnly, null);
-      var alignedOnly = { paint: stroke.paint, weight: stroke.weight, align: stroke.align, cap: stroke.cap, join: stroke.join, miterLimit: stroke.miterLimit, dashes: stroke.dashes };
-      if (stroke.align === 'INSIDE' || stroke.align === 'OUTSIDE') alignedOnly.weight = stroke.weight * 2;
-      setStroke(lineOnly, alignedOnly, name);
-      if (stroke.align === 'INSIDE') {
-        var strokeOnlyClip = drawShape(strokeOnly, shape);
-        makeClipping(strokeOnly, strokeOnlyClip);
-      } else {
-        lineOnly.zOrder(ZOrderMethod.SENDTOBACK);
-        warn(name + ': outside stroke without a fill is an approximation');
-      }
-      return strokeOnly;
+    // Offset the centerline by half the width and keep the actual Illustrator stroke editable.
+    if (!fills.length && stroke) {
+      var edge = drawShape(container, shape);
+      applyFill(edge, null);
+      setAlignedStroke(edge, stroke, name);
+      return edge;
     }
 
     var outer = stroke ? container.groupItems.add() : container;
@@ -444,20 +468,21 @@ var F2A = (function () {
 
     var line = drawShape(outer, shape);
     applyFill(line, null);
-    var aligned = { paint: stroke.paint, weight: stroke.weight, align: stroke.align, cap: stroke.cap, join: stroke.join, miterLimit: stroke.miterLimit, dashes: stroke.dashes };
-    if (stroke.align === 'INSIDE' || stroke.align === 'OUTSIDE') aligned.weight = stroke.weight * 2;
-    setStroke(line, aligned, name);
-    if (stroke.align === 'INSIDE') {
-      var strokeClip = drawShape(outer, shape);
-      makeClipping(outer, strokeClip);
-    } else if (stroke.align === 'OUTSIDE') {
-      line.zOrder(ZOrderMethod.SENDTOBACK);
-      if (!solidFills.length && !gradientFills.length && !hasImage(fills)) {
-        warn(name + ': outside stroke without a fill is an approximation');
-      }
-    }
+    setAlignedStroke(line, stroke, name);
     outer.name = name;
     return outer;
+  }
+
+  function setAlignedStroke(item, stroke, name) {
+    setStroke(item, stroke, name);
+    if (stroke.align !== 'CENTER') {
+      var offset = stroke.weight / 2;
+      if (stroke.align === 'INSIDE') offset = -offset;
+      var join = stroke.join === 'ROUND' ? 0 : stroke.join === 'BEVEL' ? 1 : 2;
+      item.applyEffect('<LiveEffect name="Adobe Offset Path"><Dict data="R ofst ' + offset +
+        ' R mlim ' + Math.max(1, stroke.miterLimit || 4) + ' I jntp ' + join + ' "/></LiveEffect>');
+    }
+    item.opacity = stroke.paint.opacity * 100;
   }
 
   function makeClipping(group, mask) {
@@ -561,6 +586,19 @@ var F2A = (function () {
     return s.replace(/\u2028/g, '\u0003').replace(/\r\n|\n/g, '\r');
   }
 
+  // Record ranges in the string actually assigned to Illustrator (CRLF becomes one character).
+  function prepareTextRuns(text, runs) {
+    var contents = '', offsets = [0];
+    for (var i = 0; i < runs.length; i++) {
+      var run = runs[i];
+      var start = run.start;
+      if (start && text.charAt(start) === '\n' && text.charAt(start - 1) === '\r') start++;
+      contents += aiText(applyCase(text.slice(start, run.end), run.textCase));
+      offsets.push(contents.length);
+    }
+    return { contents: contents, offsets: offsets };
+  }
+
   var JUSTIFY = { LEFT: 'LEFT', CENTER: 'CENTER', RIGHT: 'RIGHT', JUSTIFIED: 'FULLJUSTIFYLASTLINELEFT' };
 
   function buildText(container, n) {
@@ -573,12 +611,17 @@ var F2A = (function () {
     // Figma centers the glyph box (ascent + descent) inside the line height.
     var baseline = (lineHeight - (metrics.ascent + metrics.descent)) / 2 + metrics.ascent;
 
-    var contents = '';
-    for (i = 0; i < runs.length; i++) contents += applyCase(n.characters.substring(runs[i].start, runs[i].end), runs[i].textCase);
+    var prepared = prepareTextRuns(n.characters, runs);
 
     var r = n.rect, tf;
     var point = n.autoResize === 'WIDTH_AND_HEIGHT';
-    if (point) {
+    if (n.textPath) {
+      var guide = addSubpath(container, n.textPath.curve);
+      guide.filled = false;
+      guide.stroked = false;
+      tf = container.textFrames.pathText(guide);
+      tf.startTValue = n.textPath.start;
+    } else if (point) {
       // ExtendScript mis-parses nested ternaries.
       var ax = r.x;
       if (n.alignH === 'CENTER') ax = r.x + r.w / 2;
@@ -594,7 +637,9 @@ var F2A = (function () {
       tf.firstBaselineMin = baseline;
       if (n.autoResize === 'NONE' && n.alignV !== 'TOP') warn(n.name + ': vertical text alignment ' + n.alignV + ' is not transferred');
     }
-    tf.contents = aiText(contents);
+    tf.contents = prepared.contents;
+    setFont(tf.story.textRange.characterAttributes, firstFont);
+    tf.story.textRange.characterAttributes.size = first.fontSize;
 
     var para = tf.textRange.paragraphAttributes;
     para.justification = Justification[JUSTIFY[n.alignH] || 'LEFT'];
@@ -602,9 +647,11 @@ var F2A = (function () {
 
     for (i = 0; i < runs.length; i++) {
       var run = runs[i];
-      if (run.end <= run.start) continue;
-      var range = tf.textRange.characters[run.start];
-      range.length = run.end - run.start;
+      if (prepared.offsets[i + 1] <= prepared.offsets[i]) continue;
+      // A story range includes overset text while an area frame is being styled and reflowing.
+      var range = tf.story.textRange;
+      range.end = prepared.offsets[i + 1];
+      range.start = prepared.offsets[i];
       var ca = range.characterAttributes;
       var font = findFont(run.fontFamily, run.fontStyle);
       setFont(ca, font);
@@ -627,7 +674,7 @@ var F2A = (function () {
     }
 
     var m = n.matrix;
-    if (Math.abs(m[1]) > EPS || Math.abs(m[2]) > EPS || m[0] < 0 || m[3] < 0) {
+    if (!n.textPath && (Math.abs(m[1]) > EPS || Math.abs(m[2]) > EPS || m[0] < 0 || m[3] < 0)) {
       var mat = app.getIdentityMatrix();
       mat.mValueA = m[0];
       mat.mValueB = -m[1];
@@ -664,6 +711,10 @@ var F2A = (function () {
       return;
     }
     if (!item) return;
+    if (n.type === 'text' && opts.outlineText) {
+      try { item = item.createOutline(); }
+      catch (e) { warn(n.name + ': could not outline text; kept editable text'); }
+    }
     applyCommon(item, n);
     finish(item, n);
   }
@@ -784,7 +835,12 @@ var F2A = (function () {
     var b = manualBleed();
     var bleed = b === null ? bleedOf(first) : [b, b, b, b];
     var space = opts.colorMode === 'RGB' ? DocumentColorSpace.RGB : DocumentColorSpace.CMYK;
-    var d = app.documents.add(space, first.trim.w, first.trim.h);
+    var preset = new DocumentPreset();
+    preset.units = RulerUnits.Millimeters;
+    preset.colorMode = space;
+    preset.width = first.trim.w;
+    preset.height = first.trim.h;
+    var d = app.documents.addDocument(app.startupPresetsList[0], preset, false);
     if (bleed[0] < 0.01 && bleed[1] < 0.01 && bleed[2] < 0.01 && bleed[3] < 0.01) return d;
     try {
       var r = F2ABleed.apply(d, bleed, Folder.temp.fsName.replace(/\\/g, '/'));
@@ -822,6 +878,39 @@ var F2A = (function () {
     return copy;
   }
 
+  // Reflect only artwork touching a missing bleed strip. Existing Figma bleed stays in place.
+  function addBleedEdges(layer, source, frame, area) {
+    var bleed = layer.groupItems.add();
+    bleed.name = 'Bleed';
+    bleed.zOrder(ZOrderMethod.SENDTOBACK);
+    var xs = [area.x, Math.max(area.x, frame.x), Math.min(area.x + area.w, frame.x + frame.w), area.x + area.w];
+    var ys = [area.y, Math.max(area.y, frame.y), Math.min(area.y + area.h, frame.y + frame.h), area.y + area.h];
+    for (var row = 0; row < 3; row++) {
+      for (var col = 0; col < 3; col++) {
+        var rect = { x: xs[col], y: ys[row], w: xs[col + 1] - xs[col], h: ys[row + 1] - ys[row] };
+        if ((col === 1 && row === 1) || rect.w <= EPS || rect.h <= EPS) continue;
+        var m = app.getIdentityMatrix();
+        if (col !== 1) { m.mValueA = -1; m.mValueTX = 2 * X(col === 0 ? frame.x : frame.x + frame.w); }
+        if (row !== 1) { m.mValueD = -1; m.mValueTY = 2 * Y(row === 0 ? frame.y : frame.y + frame.h); }
+        var x1 = m.mValueA * X(rect.x) + m.mValueTX, x2 = m.mValueA * X(rect.x + rect.w) + m.mValueTX;
+        var y1 = m.mValueD * Y(rect.y) + m.mValueTY, y2 = m.mValueD * Y(rect.y + rect.h) + m.mValueTY;
+        var tile = bleed.groupItems.add();
+        for (var k = source.pageItems.length - 1; k >= 0; k--) {
+          var item = source.pageItems[k];
+          if (item.hidden) continue;
+          var bounds = item.visibleBounds;
+          if (bounds[2] <= Math.min(x1, x2) || bounds[0] >= Math.max(x1, x2) ||
+              bounds[1] <= Math.min(y1, y2) || bounds[3] >= Math.max(y1, y2)) continue;
+          item.duplicate(tile, ElementPlacement.PLACEATBEGINNING);
+        }
+        if (!tile.pageItems.length) { tile.remove(); continue; }
+        tile.transform(m, true, true, true, true, 100, Transformation.DOCUMENTORIGIN);
+        makeClipping(tile, drawShape(tile, { rect: rect, radii: [0, 0, 0, 0] }));
+      }
+    }
+    if (!bleed.pageItems.length) bleed.remove();
+  }
+
   function buildArtboard(ab, index, pos) {
     dx = pos.x - ab.trim.x;
     dy = pos.y - ab.trim.y;
@@ -835,19 +924,29 @@ var F2A = (function () {
 
     pageFill = null;
     var root = layer;
-    if (ab.clip) {
+    var area = artboardArea(ab);
+    var extend = manualBleed() > 0 && (area.x < ab.rect.x - EPS || area.y < ab.rect.y - EPS ||
+      area.x + area.w > ab.rect.x + ab.rect.w + EPS || area.y + area.h > ab.rect.y + ab.rect.h + EPS);
+    if (ab.clip || extend) {
       root = layer.groupItems.add();
       root.name = ab.name;
     }
-    var area = artboardArea(ab);
     if (ab.fills.length) {
-      var bg = paintedShape(root, { rect: area, radii: [0, 0, 0, 0] }, ab.fills, [], 'Background');
+      var bg = paintedShape(root, { rect: ab.rect, radii: [0, 0, 0, 0] }, ab.fills, [], 'Background');
       bg.name = 'Background';
       var targets = styleTargets(bg);
       if (targets.length && targets[0].typename === 'PathItem' && targets[0].filled) pageFill = targets[0].fillColor;
     }
     for (var i = 0; i < ab.children.length; i++) buildNode(root, ab.children[i]);
-    if (ab.clip) makeClipping(root, drawShape(root, { rect: area, radii: [0, 0, 0, 0] }));
+    if (extend && root.pageItems.length) addBleedEdges(layer, root, ab.rect, area);
+    if (ab.clip) {
+      var clipArea = extend ? { x: Math.max(area.x, ab.rect.x), y: Math.max(area.y, ab.rect.y) } : area;
+      if (extend) {
+        clipArea.w = Math.min(area.x + area.w, ab.rect.x + ab.rect.w) - clipArea.x;
+        clipArea.h = Math.min(area.y + area.h, ab.rect.y + ab.rect.h) - clipArea.y;
+      }
+      makeClipping(root, drawShape(root, { rect: clipArea, radii: [0, 0, 0, 0] }));
+    }
 
     if (index > 0 && manualBleed() === null) {
       var b = bleedOf(ab), b0 = bleedOf(firstArtboard);
@@ -892,7 +991,7 @@ var F2A = (function () {
     } finally {
       app.userInteractionLevel = prevLevel;
     }
-    return { ok: true, created: created, warnings: warnings, builderRevision: '2026-10-24.2' };
+    return { ok: true, created: created, warnings: warnings, builderRevision: '2026-11-29.1' };
   }
 
   // ---------- color preview ----------

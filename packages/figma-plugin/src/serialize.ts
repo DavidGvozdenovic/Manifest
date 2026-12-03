@@ -291,7 +291,7 @@ function warnEffects(node: SceneNode, ctx: Ctx) {
   }
 }
 
-async function serializeText(node: TextNode, ctx: Ctx): Promise<IRTextNode> {
+async function serializeText(node: TextNode | TextPathNode, ctx: Ctx): Promise<IRTextNode> {
   const segments = node.getStyledTextSegments([
     'fontName',
     'fontSize',
@@ -329,16 +329,23 @@ async function serializeText(node: TextNode, ctx: Ctx): Promise<IRTextNode> {
 
   const m = transformOf(node);
   const [x, y] = apply(m, 0, 0, ctx);
+  let textPath: IRTextNode['textPath'];
+  if (node.type === 'TEXT_PATH') {
+    const curve = geometryFrom(node.vectorPaths, m, ctx).flatMap(g => g.subpaths).find(p => p.points.length >= 2);
+    if (curve) textPath = { curve, start: node.textPathStartData.segment + node.textPathStartData.position };
+    else ctx.warnings.push(`${label(node)}: missing text path, exported as straight text`);
+  }
   return {
     ...base(node),
     type: 'text',
     characters: node.characters,
     rect: { x, y, w: node.width, h: node.height },
     matrix: [m[0][0], m[1][0], m[0][1], m[1][1]],
-    autoResize: node.textAutoResize,
+    textPath,
+    autoResize: node.type === 'TEXT' ? node.textAutoResize : 'WIDTH_AND_HEIGHT',
     alignH: node.textAlignHorizontal,
     alignV: node.textAlignVertical,
-    paragraphSpacing: node.paragraphSpacing === figma.mixed ? 0 : node.paragraphSpacing,
+    paragraphSpacing: node.type === 'TEXT' && node.paragraphSpacing !== figma.mixed ? node.paragraphSpacing : 0,
     runs,
   };
 }
@@ -360,7 +367,7 @@ function shapeGeometry(node: SceneNode, ctx: Ctx): IRGeometry[] | null {
   if (node.type === 'FRAME' || node.type === 'COMPONENT' || node.type === 'INSTANCE') {
     return node.fills !== figma.mixed && node.fills.length ? rectGeometry(m, node.width, node.height, ctx) : null;
   }
-  if (node.type === 'VECTOR') return geometryFrom(node.vectorPaths, m, ctx);
+  if (node.type === 'VECTOR') return geometryFrom(node.fillGeometry?.length && node.fills !== figma.mixed && node.fills.length ? node.fillGeometry : node.vectorPaths, m, ctx);
   if (node.type === 'LINE') {
     const a = apply(m, 0, 0, ctx);
     const b = apply(m, node.width, 0, ctx);
@@ -369,6 +376,49 @@ function shapeGeometry(node: SceneNode, ctx: Ctx): IRGeometry[] | null {
   if ('fillGeometry' in node && node.fillGeometry.length) return geometryFrom(node.fillGeometry, m, ctx);
   if ('strokeGeometry' in node && node.strokeGeometry.length) return geometryFrom(node.strokeGeometry, m, ctx);
   return null;
+}
+
+/** Round straight segments in local coordinates so Illustrator can stroke the centerline. */
+function routeGeometry(node: VectorNode, ctx: Ctx): IRGeometry[] {
+  const radii = new Map<string, number>();
+  const key = (x: number, y: number) => x.toFixed(4) + ',' + y.toFixed(4);
+  for (const v of node.vectorNetwork?.vertices ?? []) {
+    if (v.cornerRadius !== undefined) radii.set(key(v.x, v.y), v.cornerRadius);
+  }
+  const m = transformOf(node);
+  return node.vectorPaths.map(path => ({
+    evenodd: path.windingRule === 'EVENODD',
+    subpaths: parsePath(path.data, (x, y) => [x, y]).map(sp => {
+      const points: IRPoint[] = [];
+      const n = sp.points.length;
+      const cuts = sp.points.map((p, i) => {
+        const prev = sp.points[(i + n - 1) % n], next = sp.points[(i + 1) % n];
+        const radius = radii.get(key(p[0], p[1])) ?? (typeof node.cornerRadius === 'number' ? node.cornerRadius : 0);
+        if (!radius || (!sp.closed && (i === 0 || i === n - 1)) ||
+            prev[4] !== prev[0] || prev[5] !== prev[1] || next[2] !== next[0] || next[3] !== next[1] ||
+            p[2] !== p[0] || p[3] !== p[1] || p[4] !== p[0] || p[5] !== p[1]) return null;
+        const a = Math.hypot(prev[0]-p[0], prev[1]-p[1]), b = Math.hypot(next[0]-p[0], next[1]-p[1]);
+        if (a < EPS || b < EPS) return null;
+        const ux = (p[0]-prev[0])/a, uy = (p[1]-prev[1])/a, vx = (next[0]-p[0])/b, vy = (next[1]-p[1])/b;
+        const turn = Math.acos(Math.max(-1, Math.min(1, ux*vx + uy*vy)));
+        if (turn < EPS || Math.PI-turn < EPS) return null;
+        const tan = Math.tan(turn/2);
+        return { ux, uy, vx, vy, a, b, cut: Math.min(a,b,radius*tan), handleRatio: 4/3*Math.tan(turn/4)/tan };
+      });
+      sp.points.forEach((p, i) => {
+        const c = cuts[i];
+        if (!c) { points.push(p); return; }
+        const before = cuts[(i+n-1)%n]?.cut ?? 0, after = cuts[(i+1)%n]?.cut ?? 0;
+        const cut = c.cut * Math.min(1, c.a/(before+c.cut), c.b/(after+c.cut));
+        const h = cut*c.handleRatio;
+        const x = p[0]-c.ux*cut, y = p[1]-c.uy*cut, ex = p[0]+c.vx*cut, ey = p[1]+c.vy*cut;
+        points.push([x,y,x,y,x+c.ux*h,y+c.uy*h], [ex,ey,ex-c.vx*h,ey-c.vy*h,ex,ey]);
+      });
+      return { closed: sp.closed, points: points.map(p => [
+        ...apply(m,p[0],p[1],ctx), ...apply(m,p[2],p[3],ctx), ...apply(m,p[4],p[5],ctx),
+      ] as IRPoint) };
+    }),
+  }));
 }
 
 async function serializeNode(node: SceneNode, ctx: Ctx): Promise<IRNode | null> {
@@ -380,6 +430,7 @@ async function serializeNode(node: SceneNode, ctx: Ctx): Promise<IRNode | null> 
       return null;
 
     case 'TEXT':
+    case 'TEXT_PATH':
       return serializeText(node, ctx);
 
     case 'FRAME':
@@ -400,12 +451,32 @@ async function serializeNode(node: SceneNode, ctx: Ctx): Promise<IRNode | null> 
         group.frame = isAxisAligned(m)
           ? { rect: mappedRect(m, node.width, node.height, ctx), radii: radiiOf(node), clip }
           : { radii: [0, 0, 0, 0], geometry: rectGeometry(m, node.width, node.height, ctx), clip };
+        if ('strokeGeometry' in node && node.strokeGeometry.length && group.strokes.length) {
+          let border: IRNode = {
+            ...base(node), type: 'path', name: node.name + ' · stroke', opacity: 1,
+            blendMode: 'NORMAL', locked: false, geometry: geometryFrom(node.strokeGeometry, m, ctx),
+            fills: group.strokes.map(s => s.paint), strokes: [],
+          };
+          const stroke = group.strokes[0], rect = group.frame.rect;
+          if (rect && group.strokes.length === 1) {
+            const d = stroke.align === 'OUTSIDE' ? stroke.weight / 2 : stroke.align === 'INSIDE' ? -stroke.weight / 2 : 0;
+            if (rect.w + 2*d > 0 && rect.h + 2*d > 0) {
+              border = { ...base(node), type: 'rect', name: border.name, opacity: 1, locked: false, blendMode: 'NORMAL',
+                rect: { x: rect.x-d, y: rect.y-d, w: rect.w+2*d, h: rect.h+2*d },
+                radii: group.frame.radii.map(r => r ? Math.max(0, r+d) : 0) as [number,number,number,number],
+                fills: [], strokes: [{ ...stroke, align: 'CENTER' }] };
+            }
+          }
+          return { ...base(node), type: 'group', fills: [], strokes: [], children: [
+            { ...group, strokes: [], opacity: 1, blendMode: 'NORMAL', locked: false }, border,
+          ] };
+        }
       }
       return group;
     }
 
     case 'RECTANGLE':
-      if (isAxisAligned(m)) {
+      if (isAxisAligned(m) && !(node.strokes.some(p => p.visible !== false && 'gradientStops' in p) && node.strokeGeometry?.length)) {
         return {
           ...base(node),
           type: 'rect',
@@ -422,6 +493,46 @@ async function serializeNode(node: SceneNode, ctx: Ctx): Promise<IRNode | null> 
     case 'POLYGON':
     case 'STAR':
     case 'BOOLEAN_OPERATION': {
+      const visibleStrokes = node.strokes.filter(p => p.visible !== false);
+      if (node.type === 'ELLIPSE' && !node.arcData.innerRadius &&
+          Math.abs(node.arcData.endingAngle - node.arcData.startingAngle) >= 2*Math.PI - EPS &&
+          visibleStrokes.length === 1 && visibleStrokes[0].type === 'SOLID' &&
+          node.fills !== figma.mixed && node.fills.every(p => p.type === 'SOLID' && (p.opacity ?? 1) === 1) &&
+          Math.abs(node.width-node.height) < EPS && node.fillGeometry.length) {
+        const strokes = await strokesOf(node, ctx);
+        const stroke = strokes[0];
+        if (stroke && node.width > stroke.weight) {
+          const d = stroke.align === 'OUTSIDE' ? stroke.weight/2 : stroke.align === 'INSIDE' ? -stroke.weight/2 : 0;
+          const scale = 1 + 2*d/node.width;
+          const circle: Transform = [
+            [m[0][0]*scale, m[0][1]*scale, m[0][2]-d*(m[0][0]+m[0][1])],
+            [m[1][0]*scale, m[1][1]*scale, m[1][2]-d*(m[1][0]+m[1][1])],
+          ];
+          return { ...base(node), type: 'path', geometry: geometryFrom(node.fillGeometry, circle, ctx),
+            fills: await fillsOf(node, ctx), strokes: [{ ...stroke, align: 'CENTER' }] };
+        }
+      }
+      if (node.type === 'VECTOR' && visibleStrokes.length === 1 && visibleStrokes[0].type === 'SOLID' &&
+          node.fills !== figma.mixed && !node.fills.some(p => p.visible !== false)) {
+        return { ...base(node), type: 'path', geometry: routeGeometry(node, ctx), fills: [], strokes: await strokesOf(node, ctx) };
+      }
+      if (visibleStrokes.some(p => 'gradientStops' in p) && node.strokeGeometry?.length &&
+          visibleStrokes.every(p => p.type === 'SOLID' || 'gradientStops' in p)) {
+        const paints: IRPaint[] = [];
+        for (const p of visibleStrokes) {
+          if (p.type === 'SOLID') paints.push(await solid(p, visibleStrokes.length === 1 ? node.strokeStyleId : undefined));
+          else if ('gradientStops' in p) paints.push(gradientPaint(p, node, ctx));
+        }
+        const stroke: IRNode = { ...base(node), type: 'path', geometry: geometryFrom(node.strokeGeometry, m, ctx),
+          fills: paints, strokes: [] };
+        const fills = await fillsOf(node, ctx);
+        if (!fills.length || !node.fillGeometry.length) return stroke;
+        const child = { opacity: 1, locked: false, blendMode: 'NORMAL' };
+        return { ...base(node), type: 'group', fills: [], strokes: [], children: [
+          { ...base(node), ...child, type: 'path', geometry: geometryFrom(node.fillGeometry, m, ctx), fills, strokes: [] },
+          { ...stroke, ...child },
+        ] };
+      }
       const geometry = shapeGeometry(node, ctx);
       if (!geometry) {
         ctx.warnings.push(`${label(node)}: no geometry, skipped`);
@@ -490,7 +601,7 @@ function gradientPaint(p: GradientPaint, node: SceneNode & LayoutMixin, ctx: Ctx
 async function loadFontsFor(nodes: readonly SceneNode[]) {
   const seen = new Map<string, FontName>();
   const walk = (n: SceneNode) => {
-    if (n.type === 'TEXT' && n.characters.length) {
+    if ((n.type === 'TEXT' || n.type === 'TEXT_PATH') && n.characters.length) {
       try {
         for (const font of n.getRangeAllFontNames(0, n.characters.length)) {
           seen.set(`${font.family}__${font.style}`, font);

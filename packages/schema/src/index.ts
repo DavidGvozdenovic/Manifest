@@ -27,6 +27,7 @@ export interface BuildOptions {
   /** Document raster resolution in Illustrator. */
   ppi: 72 | 150 | 300;
   embedImages: boolean;
+  outlineText?: boolean;
 }
 
 export type CMYK = [number, number, number, number];
@@ -169,6 +170,7 @@ export interface IRTextRun {
 }
 
 export interface IRTextNode extends IRBase {
+  textPath?: { curve: IRSubpath; start: number };
   type: 'text';
   characters: string;
   rect: IRRect;

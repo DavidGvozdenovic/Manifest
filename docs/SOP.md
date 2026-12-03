@@ -1,7 +1,6 @@
 # SOP — Figma → Illustrator (1:1, editabilno, spremno za štampu)
 
 Javni naziv: **Manifest by davidflow** (ranije F2A / FigmaToIllustrator)
-Referenca: [Battle Axe Overlord](https://battleaxe.co/overlord) (funkcija „Figma → Illustrator“, v2.9.0)
 
 ---
 
@@ -12,7 +11,6 @@ Referenca: [Battle Axe Overlord](https://battleaxe.co/overlord) (funkcija „Fig
 | Korisnici | Javno — Figma Community + potpisan `.zxp` (Win i Mac); nema Adobe Exchange u v1 |
 | Okruženje | Windows i macOS, Illustrator 2022+ (CEP / CSXS 9–12), Figma desktop |
 | Repo | GitHub + Releases (`Manifest-x.y.z.zxp`); vidi `docs/publish.md` |
-| Overlord | Nemamo ga — poređenje samo sa Figma SVG/PDF/paste baseline-om |
 | Štampa | Veliki format, vizitkarte/flajeri/posteri, brand materijali |
 | Prioritet MVP-a | Boje za štampu + editabilan tekst + fotografije |
 | UI | React; engleski podrazumevano, srpski locale |
@@ -27,7 +25,7 @@ Posledice:
 
 ## Presek (24.10.2026)
 
-Jedan izvor istine je repo `C:\Users\david\.cursor\FigmaToIllustrator`. GitHub: [DavidGvozdenovic/Manifest](https://github.com/DavidGvozdenovic/Manifest). Grana `main` prati `origin/main`. Objavljena verzija je **v0.1.0** (11.10.2026). Artefakt te verzije je `dist/Manifest-0.1.0.zxp` (potpisana kopija `dist/Manifest-0.1.0-signed.zxp`). Na Desktopu stoji ista kopija `Manifest-0.1.0.zxp`. Stariji paketi `dist/F2A-0.1.0*` su od pre preimenovanja u Manifest i ne idu u sledeći release.
+Izvorni kod: [DavidGvozdenovic/Manifest](https://github.com/DavidGvozdenovic/Manifest). Potpisane pakete za Illustrator objavljujemo na [GitHub Releases](https://github.com/DavidGvozdenovic/Manifest/releases).
 
 | Šta | Gde |
 |---|---|
@@ -43,7 +41,7 @@ Kopija `Desktop\Manifest` (samo `manifest.json` + `dist` od 11.10.2026, bajt-ide
 
 ### Na `main`, još nije GitHub release
 
-Izmene su snimljene na `main`. Objavljeni GitHub release je i dalje **v0.1.0**. Sledeći artefakt je **0.1.1**: `npm run pack:zxp`, pa `gh release create v0.1.1`.
+Verzija paketa prati oznaku GitHub izdanja i verziju CEP manifesta.
 
 Figma Community update ide iz desktopa, sa ovog istog manifesta: Figma meni → Plugins → Manage plugins → kod Manifest izaberi **Publish new version** (ako nema te stavke, prvo **Locate local version** na `packages/figma-plugin/manifest.json`). Id `1691139184578069124` mora ostati. Dok je badge **In review**, nova verzija ide u isti review.
 
@@ -65,7 +63,7 @@ npm run dev              # watch mode za Figma plugin
 ```
 
 1. Restartuj Illustrator → `Window > Extensions > Manifest` (servis kreće u pozadini; panel je opcion za log / import). Radi kad piše **Ready — service on localhost:7531**.
-2. Figma desktop → `Plugins > Development > Import plugin from manifest…` → `C:\Users\david\.cursor\FigmaToIllustrator\packages\figma-plugin\manifest.json`. Samo ovaj fajl.
+2. Figma desktop → `Plugins > Development > Import plugin from manifest…` → `packages/figma-plugin/manifest.json`. Samo ovaj fajl.
 3. Selektuj frame-ove → pokreni plugin → „Pošalji u Illustrator“.
 
 Builder (`packages/ai-panel/jsx/builder.jsx`) se učitava iznova pri svakom slanju — izmene ne traže restart Illustratora. Panel debug: `http://localhost:8088` u Chrome-u.
@@ -86,36 +84,11 @@ Builder (`packages/ai-panel/jsx/builder.jsx`) se učitava iznova pri svakom slan
 
 ---
 
-## 0. Pravila igre (pročitati pre svega)
+## 0. Izvori i licence
 
-Cilj je da napravimo **sopstveni alat koji radi isto što i Overlord**, a ne da kopiramo njihov kod.
+Za razvoj koristimo dokumentaciju Figma Plugin API-ja i Illustrator scripting API-ja. Pri uključivanju spoljnog koda proveriti licencu i sačuvati propisana obaveštenja o autorstvu.
 
-**Dozvoljeno („clean-room“ pristup):**
-- Analiza javnih informacija (sajt, dokumentacija, YouTube tutorijali, changelog, Discord).
-- Black-box testiranje: kupljena/trial verzija, šaljemo test fajlove i poredimo **rezultat** u Illustratoru (struktura slojeva, tekst, gradijenti, swatch-evi).
-- Čitanje open-source koda AEUX-a (njihov prethodnik, Figma → After Effects) uz poštovanje njegove licence — proveriti `LICENSE` u repou pre preuzimanja bilo čega.
-- Čitanje Figma Plugin API i Illustrator scripting dokumentacije.
-
-**Nije dozvoljeno:**
-- Dekompajliranje / raspakivanje Overlord aplikacije, Figma plugina ili CEP ekstenzije i preuzimanje njihovog koda.
-- Zaobilaženje licenciranja, presretanje i reprodukcija njihovog protokola radi korišćenja bez licence.
-- Korišćenje imena „Overlord“ ili njihovih asseta.
-
-Sve što saznamo iz black-box testova beležimo u `docs/research/` kao opis **ponašanja**, ne implementacije.
-
----
-
-## 1. Šta znamo o Overlordu (javno)
-
-| Činjenica | Izvor | Šta znači za nas |
-|---|---|---|
-| Desktop app u **Tauri + Svelte** | FAQ na sajtu | Postoji lokalni „hub“ između aplikacija |
-| Adobe deo je **Bolt CEP** (Hyper Brew) | FAQ | CEP panel + ExtendScript gradi slojeve u Ai |
-| Figma plugin je **Bolt Figma** | FAQ | Plugin + UI iframe, šalje podatke lokalno |
-| Sve radi lokalno, offline | FAQ „Is my art private?“ | Transport je `localhost` (HTTP/WebSocket) |
-| Figma web i desktop oba rade | sajt | Iz browsera se gađa `localhost` → CORS/PNA pitanje |
-| Tekst editabilan sa per-character stilom | sajt | Koriste `getStyledTextSegments` ili ekvivalent |
-| Freeform/mesh gradijenti → rasterizacija | sajt | Isto pravilo za Figma angular/diamond |
+## 1. Arhitektura Manifesta
 
 **Naša pojednostavljena arhitektura:** desktop app nam nije potreban za v1. CEP panel u Illustratoru može da pokrene Node.js server, pa Figma plugin priča direktno sa Illustratorom.
 
@@ -138,7 +111,7 @@ Sve što saznamo iz black-box testova beležimo u `docs/research/` kao opis **po
    - Figma → Export PDF → otvori u Ai
    - Copy/Paste iz Figme u Ai
    Zabeleži šta puca. To je lista problema koje moramo da rešimo bolje (tipično: tekst razbijen po linijama, izgubljeni fontovi, gradijenti kao slike, nazivi slojeva nestaju, maske u ugnježdenim grupama, efekti rasterizovani).
-2. **Black-box test Overlorda** (trial ili licenca) — isti fajlovi, ista tabela. Fotografiši Layers panel, Appearance panel, Swatches.
+2. **Provera Manifesta** — prenesi iste fajlove i uporedi slojeve, Appearance i Swatches u Illustratoru.
 3. **Test fajlovi** (`fixtures/figma/`) — jedna Figma stranica po temi:
    - Oblici: rect (uniformni i per-corner radius), ellipse (sa arc/ratio), polygon, star, line, vector sa krivama
    - Boolean: union, subtract, intersect, exclude, ugnježdeni
@@ -160,15 +133,15 @@ FigmaToIllustrator/
 ├─ docs/                 SOP, research, mapping
 ├─ packages/
 │  ├─ schema/            TypeScript tipovi zajedničkog JSON formata (F2A-IR)
-│  ├─ figma-plugin/      Bolt Figma (code.ts + UI)
-│  └─ ai-panel/          Bolt CEP (Node server + ExtendScript builder)
+│  ├─ figma-plugin/      Figma plugin (code.ts + UI)
+│  └─ ai-panel/          CEP panel (Node server + ExtendScript builder)
 └─ fixtures/             test fajlovi + očekivani rezultati
 ```
 
 - Monorepo (npm workspaces), TypeScript svuda. `pnpm` nije instaliran.
 - `schema` paket je jedini ugovor između Figme i Illustratora — obe strane ga importuju.
-- Bolt CEP: uključiti Node (`--enable-nodejs`), target Illustrator 2022+.
-- ExtendScript nema `JSON` — Bolt CEP to rešava; inače dodati `json2.js` polyfill.
+- CEP: uključiti Node (`--enable-nodejs`), target Illustrator 2022+.
+- Za razmenu JSON podataka koristi funkcije za serijalizaciju iz Illustrator builder-a.
 
 ---
 
@@ -238,7 +211,7 @@ Puna definicija živi u `packages/schema` i verzioniše se (`irVersion`).
 | Boolean | compound path ili Live Pathfinder (`executeMenuCommand`) | ostaje editabilno |
 | Solid fill | `RGBColor` / `CMYKColor` | vidi Faza 6 |
 | Linear/radial gradient | `Gradient` + `GradientColor` + matrica | najteži deo matematike |
-| Angular/diamond gradient | rasterizacija (kao Overlord) | opcija u UI |
+| Angular/diamond gradient | rasterizacija | opcija u UI |
 | Image fill | `placedItems` / `rasterItems` + clip | `embed()` za štampu |
 | Stroke center | `strokeWidth`, `strokeDashes`, `strokeCap`, `strokeJoin` | |
 | Stroke inside/outside | Offset Path / outline + compound | DOM nema direktno svojstvo — istražiti |

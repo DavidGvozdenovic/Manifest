@@ -11,7 +11,7 @@ npm run typecheck
 npm run pack:zxp
 ```
 
-`dist/Manifest-0.1.0.zxp` is the Illustrator package (unsigned unless you sign it).
+`dist/Manifest-0.1.1.zxp` is the Illustrator package (unsigned unless you sign it).
 
 ## 2. Sign the ZXP (required for strangers)
 
@@ -56,7 +56,7 @@ Desktop is the supported client. Figma web may be blocked by Private Network Acc
 After the `.zxp` is signed:
 
 ```bash
-gh release create v0.1.0 dist/Manifest-0.1.0.zxp --title "Manifest 0.1.0" --notes-file docs/community-listing.md
+gh release create v0.1.1 dist/Manifest-0.1.1.zxp --title "Manifest 0.1.1" --notes-file docs/community-listing.md
 ```
 
 Attach the zxp only (not the unsigned zip) unless you are publishing a dev snapshot.
