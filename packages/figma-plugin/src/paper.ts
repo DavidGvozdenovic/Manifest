@@ -1,12 +1,14 @@
 /** ISO 216 A and B series (trim, mm). Either orientation matches. */
 
-export type PaperId = `${'A' | 'B'}${0|1|2|3|4|5|6|7|8|9|10}` | `ANSI ${'A'|'B'|'C'|'D'|'E'}`;
+export type PaperId = string;
 export type Ppi = 72 | 150 | 300;
 
 export interface PaperSize {
   id: PaperId;
   w: number;
   h: number;
+  group?: 'misc';
+  name?: string;
 }
 
 export const PAPERS: PaperSize[] = [
@@ -31,6 +33,10 @@ export const PAPERS: PaperSize[] = [
   { id: 'ANSI A', w: 215.9, h: 279.4 }, { id: 'ANSI B', w: 279.4, h: 431.8 },
   { id: 'ANSI C', w: 431.8, h: 558.8 }, { id: 'ANSI D', w: 558.8, h: 863.6 },
   { id: 'ANSI E', w: 863.6, h: 1117.6 },
+  { id: 'Business card', w: 85, h: 55, group: 'misc' },
+  { id: 'Business card 90', w: 90, h: 50, group: 'misc' },
+  { id: 'DL flyer', w: 99, h: 210, group: 'misc' },
+  { id: 'Square invitation', w: 148, h: 148, group: 'misc' },
 ];
 
 const PT_PER_MM = 72 / 25.4;
@@ -49,8 +55,8 @@ function sameSize(a: number, b: number, c: number, d: number) {
   return (Math.abs(a - c) <= TOL_MM && Math.abs(b - d) <= TOL_MM) || (Math.abs(a - d) <= TOL_MM && Math.abs(b - c) <= TOL_MM);
 }
 
-export function detectPaper(wMm: number, hMm: number): PaperSize | null {
-  return PAPERS.find((p) => sameSize(wMm, hMm, p.w, p.h)) ?? null;
+export function detectPaper(wMm: number, hMm: number, catalog = PAPERS): PaperSize | null {
+  return catalog.find((p) => sameSize(wMm, hMm, p.w, p.h)) ?? null;
 }
 
 export function paperById(id: string): PaperSize | null {

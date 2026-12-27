@@ -7,8 +7,8 @@
   "editorType": ["figma"],
   "documentAccess": "dynamic-page",
   "networkAccess": {
-    "allowedDomains": ["http://localhost:7531", "https://www.davidflow.com"],
+    "allowedDomains": ["http://localhost:7531", "https://www.davidflow.com", "https://cdn.jsdelivr.net"],
     "devAllowedDomains": ["http://localhost:7531", "https://www.davidflow.com"],
-    "reasoning": "Talks only to the Manifest panel on this computer (http://localhost:7531) so selected frames can be built in Adobe Illustrator. The byline opens https://www.davidflow.com. Artwork never leaves the machine."
+    "reasoning": "Connects to the local Illustrator panel and links to davidflow.com. CMYK PDF export downloads a version-pinned Ghostscript engine from jsDelivr and verifies its SHA-256 digest. All artwork is processed locally."
   }
 }

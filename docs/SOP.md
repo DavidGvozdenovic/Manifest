@@ -80,6 +80,7 @@ Builder (`packages/ai-panel/jsx/builder.jsx`) se učitava iznova pri svakom slan
 - ExtendScript zamka: ugnježdeni ternarni operator (`a ? b : c ? d : e`) se pogrešno parsira — koristiti if/else.
 - ExtendScript zamka: `TextFont` objekti zastare dok Ai učitava fontove (PARM greška) — font uzimati sveže preko `app.textFonts.getByName()`.
 - **Fade maske (11.10.2026):** Figma ALPHA maska sa gradientom (npr. bela 100% → 0%) postaje živi CMYK gradient overlay u boji pozadine (`GradientStop.opacity`). Slika ostaje zamenljiva. VECTOR maska + jedna solid boja (QR tačke) se pojednostavi u tu geometriju, bez clip-a.
+- **Konture teksta (27.12.2026):** oblici slova dolaze iz Figme (`TextNode.fillGeometry`), ne iz Illustratorovog `createOutline`, pa font koji nedostaje ne menja izgled. Opcija **Tekst**: za uređivanje (konture samo gde font nedostaje), konture, ili zamena fonta. Zamenu kontura kod teksta za uređivanje radi `builder.jsx`, pa panel mora biti revizija `2026-12-27` ili novija.
 - **Presek 24.10.2026:** jedan Figma manifest (repo), Desktop duplikat obrisan. v0.1.0 je i dalje poslednji GitHub release. Dva frejma `NIJE DOBAR`: brošura rotirana 90° ide u pejzaž artboard koji vidiš na canvasu; meni linije sa inside stroke-om ostaju vidljive. Plugin je ponovo buildovan (`packages/figma-plugin/dist`).
 
 ---

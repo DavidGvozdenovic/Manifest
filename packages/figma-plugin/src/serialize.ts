@@ -10,6 +10,7 @@ import {
   type IRNode,
   type IROpacityMask,
   type IRPaint,
+  type IRPathNode,
   type IRPoint,
   type IRRect,
   type IRSolidPaint,
@@ -32,6 +33,10 @@ interface Ctx {
   /** Solid behind the current artboard, used for fade overlays. */
   reveal?: IRSolidPaint;
   ppi: number;
+  /** Draw every text as Figma's own glyph shapes instead of live type. */
+  outlineText: boolean;
+  /** Send glyph shapes along with live type, for fonts Illustrator does not have. */
+  outlineFallback: boolean;
 }
 
 type Vec = [number, number];
@@ -215,11 +220,14 @@ async function imagePaint(paint: ImagePaint, node: SceneNode & LayoutMixin, ctx:
 
 async function fillsOf(node: SceneNode, ctx: Ctx): Promise<IRPaint[]> {
   if (!('fills' in node) || node.fills === figma.mixed) return [];
-  const styleId = 'fillStyleId' in node ? node.fillStyleId : undefined;
+  return paintsOf(node.fills, node, 'fillStyleId' in node ? node.fillStyleId : undefined, ctx);
+}
+
+async function paintsOf(paints: readonly Paint[], node: SceneNode, styleId: string | typeof figma.mixed | undefined, ctx: Ctx): Promise<IRPaint[]> {
   const out: IRPaint[] = [];
-  for (const p of node.fills) {
+  for (const p of paints) {
     if (p.visible === false) continue;
-    if (p.type === 'SOLID') out.push(await solid(p, node.fills.length === 1 ? styleId : undefined));
+    if (p.type === 'SOLID') out.push(await solid(p, paints.length === 1 ? styleId : undefined));
     else if (p.type === 'IMAGE') {
       const img = await imagePaint(p, node as SceneNode & LayoutMixin, ctx);
       if (img) out.push(img);
@@ -291,23 +299,231 @@ function warnEffects(node: SceneNode, ctx: Ctx) {
   }
 }
 
-async function serializeText(node: TextNode | TextPathNode, ctx: Ctx): Promise<IRTextNode> {
+const round3 = (v: number) => Math.round(v * 1000) / 1000;
+
+/** Box around a subpath, handles included. */
+function subpathBox(sp: IRSubpath) {
+  let l = Infinity, t = Infinity, r = -Infinity, b = -Infinity;
+  for (const p of sp.points) {
+    l = Math.min(l, p[0], p[2], p[4]);
+    r = Math.max(r, p[0], p[2], p[4]);
+    t = Math.min(t, p[1], p[3], p[5]);
+    b = Math.max(b, p[1], p[3], p[5]);
+  }
+  return { l, t, r, b };
+}
+
+/** Exact box around curves (control points can lie outside the curve). */
+export function inkBox(shapes: readonly IRGeometry[]): IRRect | undefined {
+  const lo = [Infinity, Infinity], hi = [-Infinity, -Infinity];
+  const add = (axis: number, v: number) => {
+    lo[axis] = Math.min(lo[axis], v);
+    hi[axis] = Math.max(hi[axis], v);
+  };
+  for (const { points, closed } of shapes.flatMap((g) => g.subpaths)) {
+    points.forEach((p, i) => {
+      const next = points[i + 1] ?? (closed ? points[0] : undefined);
+      for (const axis of [0, 1]) {
+        const p0 = p[axis];
+        add(axis, p0);
+        if (!next) continue;
+        const p1 = p[4 + axis], p2 = next[2 + axis], p3 = next[axis];
+        // Zeros of the cubic's derivative.
+        const a = p3 - 3 * p2 + 3 * p1 - p0, b = 2 * (p2 - 2 * p1 + p0), c = p1 - p0;
+        const d = Math.sqrt(b * b - 4 * a * c);
+        for (const t of Math.abs(a) < 1e-9 ? [-c / b] : [(-b + d) / (2 * a), (-b - d) / (2 * a)]) {
+          if (t > 0 && t < 1) add(axis, (1 - t) ** 3 * p0 + 3 * (1 - t) ** 2 * t * p1 + 3 * (1 - t) * t * t * p2 + t ** 3 * p3);
+        }
+      }
+    });
+  }
+  return hi[0] >= lo[0] ? { x: lo[0], y: lo[1], w: hi[0] - lo[0], h: hi[1] - lo[1] } : undefined;
+}
+
+/**
+ * Splits text outlines into separate shapes, usually one per letter. Only shapes whose boxes
+ * do not touch are separated, so counters and overlapping contours always stay together.
+ */
+export function splitGlyphs(geometry: IRGeometry): IRGeometry[] {
+  const boxes = geometry.subpaths.map(subpathBox);
+  const parent = boxes.map((_, i) => i);
+  const root = (i: number): number => {
+    while (parent[i] !== i) i = parent[i] = parent[parent[i]];
+    return i;
+  };
+  const order = boxes.map((_, i) => i).sort((i, j) => boxes[i].l - boxes[j].l);
+  let open: number[] = [];
+  for (const i of order) {
+    const box = boxes[i];
+    open = open.filter((j) => boxes[j].r >= box.l);
+    for (const j of open) {
+      if (boxes[j].t > box.b || boxes[j].b < box.t) continue;
+      const a = root(i), c = root(j);
+      parent[Math.max(a, c)] = Math.min(a, c);
+    }
+    open.push(i);
+  }
+  const shapes = new Map<number, IRSubpath[]>();
+  geometry.subpaths.forEach((sp, i) => {
+    const key = root(i);
+    const list = shapes.get(key);
+    if (list) list.push(sp);
+    else shapes.set(key, [sp]);
+  });
+  return [...shapes.values()].map((subpaths) => ({ evenodd: geometry.evenodd, subpaths }));
+}
+
+type TextSegment = Pick<StyledTextSegment, 'characters' | 'start' | 'end' | 'fills' | 'fillStyleId' | 'textDecoration'>;
+
+/**
+ * Letter shapes exactly as Figma draws them. They do not depend on any installed font.
+ * Figma returns one entry per distinct fill in order of first use, then one per decoration color.
+ */
+function textOutlines(node: TextNode | TextPathNode, segments: readonly TextSegment[], m: Transform, ctx: Ctx): { segment: number; decoration: boolean; geometry: IRGeometry }[] {
+  const paths = 'fillGeometry' in node && node.fillGeometry ? node.fillGeometry.filter((p) => p.data) : [];
+  if (!paths.length) return [];
+  const owners = (wanted: (s: TextSegment) => boolean) => {
+    const seen = new Map<string, number>();
+    segments.forEach((s, i) => {
+      if (!s.characters.trim() || !wanted(s)) return;
+      const key = JSON.stringify(s.fills);
+      if (!seen.has(key)) seen.set(key, i);
+    });
+    return [...seen.values()];
+  };
+  const painted = (s: TextSegment) => s.fills.some((p) => p.visible !== false);
+  const decorated = (s: TextSegment) => s.textDecoration !== 'NONE';
+  let letters = owners(() => true);
+  let order = [...letters, ...owners(decorated)];
+  if (order.length !== paths.length) {
+    letters = owners(painted);
+    order = [...letters, ...owners((s) => painted(s) && decorated(s))];
+  }
+  if (order.length !== paths.length) {
+    if (order.length > 1) ctx.warnings.push(`${label(node)}: outlined text uses one color; check it in Illustrator`);
+    order = paths.map(() => order[0] ?? 0);
+  }
+  const map = (x: number, y: number): Vec => {
+    const p = apply(m, x, y, ctx);
+    return [round3(p[0]), round3(p[1])];
+  };
+  return paths.map((p, i) => ({
+    segment: order[i],
+    decoration: i >= letters.length,
+    geometry: { evenodd: p.windingRule === 'EVENODD', subpaths: parsePath(p.data, map) },
+  }));
+}
+
+/** Text drawn as shapes: a group named after the layer, one path per letter. */
+async function outlinedText(node: TextNode | TextPathNode, segments: readonly TextSegment[], ctx: Ctx): Promise<IRNode | null> {
+  const outlines = textOutlines(node, segments, transformOf(node), ctx);
+  if (!outlines.length) return null;
+  let strokes = await strokesOf(node, ctx);
+  const plain = { id: node.id, visible: true, locked: false, opacity: 1, blendMode: 'NORMAL' };
+  const children: IRPathNode[] = [];
+  // An outside stroke is a halo behind the letters: draw it first at double width and keep the letters clean.
+  if (strokes.length && strokes.every((s) => s.align === 'OUTSIDE')) {
+    const halo = strokes.map((s) => ({ ...s, align: 'CENTER' as const, weight: s.weight * 2 }));
+    for (const { geometry } of outlines) {
+      children.push({ ...plain, name: `${node.name} · stroke`, type: 'path', geometry: [geometry], fills: [], strokes: halo });
+    }
+    strokes = [];
+  }
+  for (const { segment, geometry } of outlines) {
+    const s = segments[segment];
+    const fills = s ? await paintsOf(s.fills, node, s.fillStyleId, ctx) : [];
+    if (!fills.length && !strokes.length) continue;
+    // A gradient, an image or a stroke belongs to the whole text, not to each letter.
+    const whole = strokes.length > 0 || fills.length !== 1 || fills[0].type !== 'solid';
+    for (const shape of whole ? [geometry] : splitGlyphs(geometry)) {
+      children.push({ ...plain, name: '', type: 'path', geometry: [shape], fills, strokes });
+    }
+  }
+  if (!children.length) return null;
+  if (children.length === 1) return { ...children[0], ...base(node) };
+  return { ...base(node), type: 'group', fills: [], strokes: [], children };
+}
+
+/** 1. a. i. by level, as Figma numbers nested lists. */
+function listNumber(value: number, level: number): string {
+  if (level % 3 === 2) {
+    let out = '', n = value;
+    for (; n > 0; n = Math.floor((n - 1) / 26)) out = String.fromCharCode(97 + ((n - 1) % 26)) + out;
+    return out;
+  }
+  if (level % 3 === 0) {
+    const roman: [number, string][] = [[1000, 'm'], [900, 'cm'], [500, 'd'], [400, 'cd'], [100, 'c'], [90, 'xc'], [50, 'l'], [40, 'xl'], [10, 'x'], [9, 'ix'], [5, 'v'], [4, 'iv'], [1, 'i']];
+    let out = '', n = value;
+    for (const [v, r] of roman) for (; n >= v; n -= v) out += r;
+    return out;
+  }
+  return String(value);
+}
+
+/** Figma keeps list markers out of the characters; write them into the text so they are not lost. */
+export function addListMarkers(node: Pick<TextNode, 'getStyledTextSegments'>, characters: string, runs: IRTextRun[]): { characters: string; runs: IRTextRun[]; lists?: { indent: number; marker: number }[] } {
+  const items = node.getStyledTextSegments(['listOptions', 'indentation']).filter((s) => s.listOptions.type !== 'NONE');
+  if (!items.length) return { characters, runs };
+  const moved = runs.map((r) => ({ ...r }));
+  const lists: { indent: number; marker: number }[] = [];
+  const counters: number[] = [];
+  let at = 0;
+  const lines = characters.split('\n').map((line) => {
+    const start = at;
+    at += line.length + 1;
+    const item = line ? items.find((s) => s.start <= start && s.end > start) : undefined;
+    if (!item) {
+      if (line) counters.length = 0;
+      lists.push({ indent: 0, marker: 0 });
+      return line;
+    }
+    const level = Math.max(1, item.indentation);
+    counters.length = Math.min(counters.length, level);
+    counters[level - 1] = (counters[level - 1] ?? 0) + 1;
+    const marker = (item.listOptions.type === 'ORDERED' ? listNumber(counters[level - 1], level) + '.' : '\u2022') + '\t';
+    const step = 1.5 * (runs.find((r) => r.start <= start && r.end > start)?.fontSize ?? 12);
+    lists.push({ indent: level * step, marker: step });
+    runs.forEach((r, i) => {
+      if (r.start > start) moved[i].start += marker.length;
+      if (r.end > start) moved[i].end += marker.length;
+    });
+    return marker + line;
+  });
+  return { characters: lines.join('\n'), runs: moved, lists };
+}
+
+async function serializeText(node: TextNode | TextPathNode, ctx: Ctx): Promise<IRNode> {
   const segments = node.getStyledTextSegments([
     'fontName',
     'fontSize',
     'fills',
+    'fillStyleId',
     'letterSpacing',
     'lineHeight',
     'textCase',
     'textDecoration',
   ]);
+  if (ctx.outlineText && node.characters.trim()) {
+    const shapes = await outlinedText(node, segments, ctx);
+    if (shapes) return shapes;
+    ctx.warnings.push(`${label(node)}: Figma returned no outlines, sent as editable text`);
+  }
   const runs: IRTextRun[] = [];
   for (const s of segments) {
     const visibleFills = s.fills.filter((p) => p.visible !== false);
     const top = visibleFills[visibleFills.length - 1];
     let fill: IRSolidPaint | null = null;
-    if (top?.type === 'SOLID') fill = await solid(top);
-    else if (top) ctx.warnings.push(`${label(node)}: ${top.type} text fill is not supported yet`);
+    if (top?.type === 'SOLID') fill = await solid(top, s.fills.length === 1 ? s.fillStyleId : undefined);
+    else if (top) {
+      // Live type cannot carry a gradient or a photo: use a solid under it, or the middle of the gradient.
+      const under = visibleFills.filter((p): p is SolidPaint => p.type === 'SOLID').pop();
+      if (under) fill = await solid(under);
+      else if ('gradientStops' in top && top.gradientStops.length) {
+        const { color } = top.gradientStops[Math.floor(top.gradientStops.length / 2)];
+        fill = { type: 'solid', color: { r: color.r, g: color.g, b: color.b }, opacity: (top.opacity ?? 1) * color.a };
+      }
+      ctx.warnings.push(`${label(node)}: ${top.type} text fill became a solid color. Outline the text to keep it.`);
+    }
 
     const letterSpacing = s.letterSpacing.unit === 'PERCENT' ? (s.letterSpacing.value / 100) * s.fontSize : s.letterSpacing.value;
     const lineHeight =
@@ -335,10 +551,13 @@ async function serializeText(node: TextNode | TextPathNode, ctx: Ctx): Promise<I
     if (curve) textPath = { curve, start: node.textPathStartData.segment + node.textPathStartData.position };
     else ctx.warnings.push(`${label(node)}: missing text path, exported as straight text`);
   }
+  const outlines = node.characters.trim() ? textOutlines(node, segments, m, ctx) : [];
+  const text: ReturnType<typeof addListMarkers> = node.type === 'TEXT' ? addListMarkers(node, node.characters, runs) : { characters: node.characters, runs };
   return {
     ...base(node),
     type: 'text',
-    characters: node.characters,
+    characters: text.characters,
+    lists: text.lists,
     rect: { x, y, w: node.width, h: node.height },
     matrix: [m[0][0], m[1][0], m[0][1], m[1][1]],
     textPath,
@@ -346,7 +565,10 @@ async function serializeText(node: TextNode | TextPathNode, ctx: Ctx): Promise<I
     alignH: node.textAlignHorizontal,
     alignV: node.textAlignVertical,
     paragraphSpacing: node.type === 'TEXT' && node.paragraphSpacing !== figma.mixed ? node.paragraphSpacing : 0,
-    runs,
+    runs: text.runs,
+    strokes: await strokesOf(node, ctx),
+    ink: inkBox(outlines.filter((o) => !o.decoration).map((o) => o.geometry)),
+    outlines: ctx.outlineFallback && outlines.length ? outlines.map((o) => ({ run: o.segment, geometry: JSON.stringify(splitGlyphs(o.geometry)) })) : undefined,
   };
 }
 
@@ -590,6 +812,7 @@ function gradientPaint(p: GradientPaint, node: SceneNode & LayoutMixin, ctx: Ctx
     opacity: p.opacity ?? 1,
     from: apply(m, start[0], start[1], ctx),
     to: apply(m, end[0], end[1], ctx),
+    side: radial ? apply(m, ...local(0.5, 1), ctx) : undefined,
     stops: p.gradientStops.map((s) => ({
       position: s.position,
       color: { r: s.color.r, g: s.color.g, b: s.color.b },
@@ -694,9 +917,10 @@ const TRIMBOX = /^trim\s*box$/i;
 
 export type ExportFrame = FrameNode | ComponentNode | InstanceNode;
 
-export async function serializeSelection(frames: readonly ExportFrame[], options: BuildOptions): Promise<{ doc: IRDocument; assets: Asset[] }> {
+export async function serializeSelection(frames: readonly ExportFrame[], options: BuildOptions, onFrame?: (completed: number) => void): Promise<{ doc: IRDocument; assets: Asset[] }> {
   await loadFontsFor(frames);
-  const ctx: Ctx = { ox: 0, oy: 0, warnings: [], assets: new Map(), ppi: options.ppi ?? 300 };
+  const ctx: Ctx = { ox: 0, oy: 0, warnings: [], assets: new Map(), ppi: options.ppi ?? 300,
+    outlineText: !!options.outlineText, outlineFallback: options.missingFont !== 'substitute' };
 
   const artboards: IRArtboard[] = [];
   let offset = 0;
@@ -730,6 +954,7 @@ export async function serializeSelection(frames: readonly ExportFrame[], options
     });
     ctx.reveal = undefined;
     offset += seen.w + 60;
+    onFrame?.(artboards.length);
   }
 
   return {

@@ -8,8 +8,9 @@ const SETTINGS_KEY = 'manifest.settings';
 const TRIMBOX = /^trim\s*box$/i;
 
 type UIMessage =
-  | { type: 'create-frame'; paper: string; landscape: boolean; bleed: number }
+  | { type: 'create-frame'; paper: string; landscape: boolean; bleed: number; size?: {w: number; h: number; name: string} }
   | { type: 'ready' }
+  | { type: 'export-pdf'; press: boolean }
   | { type: 'export'; options: BuildOptions }
   | { type: 'save-settings'; settings: unknown }
   | { type: 'open-site'; url: string };
@@ -56,15 +57,21 @@ function postSelection() {
 
 figma.on('selectionchange', postSelection);
 
+let preparedFrames: ExportFrame[] = [];
+
 figma.ui.onmessage = async (msg: UIMessage) => {
   if (msg.type === 'create-frame') {
-    const p = paperById(msg.paper);
+    const p = msg.size ?? paperById(msg.paper);
     if (!p || !Number.isFinite(msg.bleed) || msg.bleed < 0 || msg.bleed > 100) return;
+    if (![p.w,p.h].every(v => Number.isFinite(v) && mmToPt(v) >= 0.01 && mmToPt(v + 2*msg.bleed) <= 100000)) {
+      figma.notify('Invalid frame dimensions'); return;
+    }
     const previous = figma.currentPage.selection[0]?.absoluteBoundingBox;
-    const w = mmToPt(msg.landscape ? p.h : p.w), h = mmToPt(msg.landscape ? p.w : p.h);
+    const w = mmToPt(msg.size ? p.w : msg.landscape ? Math.max(p.w,p.h) : Math.min(p.w,p.h));
+    const h = mmToPt(msg.size ? p.h : msg.landscape ? Math.min(p.w,p.h) : Math.max(p.w,p.h));
     const b = mmToPt(msg.bleed);
     const frame = figma.createFrame();
-    frame.name = p.id;
+    frame.name = msg.size?.name || msg.paper;
     frame.resize(w + 2 * b, h + 2 * b);
     frame.x = previous ? previous.x + previous.width + 60 : figma.viewport.center.x - frame.width / 2;
     frame.y = previous ? previous.y : figma.viewport.center.y - frame.height / 2;
@@ -93,14 +100,38 @@ figma.ui.onmessage = async (msg: UIMessage) => {
     postSelection();
     return;
   }
-  if (msg.type !== 'export') return;
-  const frames = selectedFrames();
+  if (msg.type !== 'export' && msg.type !== 'export-pdf') return;
+  const frames = msg.type === 'export-pdf' ? preparedFrames : selectedFrames();
   if (!frames.length) {
     figma.ui.postMessage({ type: 'error', message: 'Select at least one frame.' });
     return;
   }
   try {
-    const { doc, assets } = await serializeSelection(frames, { ...msg.options, trimboxFromSlice: true });
+    const reportFrames = (done: number) => figma.ui.postMessage({
+      type: 'progress', phase: msg.type === 'export-pdf' ? 'pages' : 'frames', done, total: frames.length,
+    });
+    reportFrames(0);
+    if (msg.type === 'export-pdf') {
+      const name = frames.length === 1 ? frames[0].name : figma.root.name;
+      const pages = [];
+      for (const frame of frames) {
+        const bounds = frame.absoluteBoundingBox;
+        const bleed = measureFrame(frame).bleedMm;
+        const insets = bounds && bleed ? bleed.map((mm, i) =>
+          mmToPt(mm) / (i % 2 ? bounds.width : bounds.height)) : null;
+        if (insets && (!insets.every(v => Number.isFinite(v) && v >= -0.000001)
+          || insets[0] + insets[2] >= 1 || insets[1] + insets[3] >= 1)) {
+          throw new Error(`Invalid Trimbox: ${frame.name}`);
+        }
+        pages.push({ bytes: await frame.exportAsync({ format: 'PDF', useAbsoluteBounds: true, colorProfile: 'DOCUMENT' }),
+          trimInsets: insets?.map(v => Math.max(0, v)) ?? null });
+        reportFrames(pages.length);
+      }
+      figma.ui.postMessage({ type: 'pdf', name, pages, press: msg.press });
+      return;
+    }
+    const { doc, assets } = await serializeSelection(frames, { ...msg.options, trimboxFromSlice: true }, reportFrames);
+    preparedFrames = frames;
     figma.ui.postMessage({ type: 'payload', doc, assets });
   } catch (e) {
     figma.ui.postMessage({ type: 'error', message: e instanceof Error ? e.message : String(e) });

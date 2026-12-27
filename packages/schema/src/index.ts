@@ -27,7 +27,10 @@ export interface BuildOptions {
   /** Document raster resolution in Illustrator. */
   ppi: 72 | 150 | 300;
   embedImages: boolean;
+  /** Send all text as letter shapes taken from Figma. */
   outlineText?: boolean;
+  /** Editable text whose font Illustrator lacks: keep Figma's letter shapes (default) or use another font. */
+  missingFont?: 'outline' | 'substitute';
 }
 
 export type CMYK = [number, number, number, number];
@@ -73,6 +76,8 @@ export interface IRGradientPaint {
   opacity: number;
   from: [number, number];
   to: [number, number];
+  /** Radial only: end of the second radius, so an oval gradient keeps its shape. */
+  side?: [number, number];
   stops: IRGradientStop[];
   swatch?: string;
 }
@@ -181,6 +186,16 @@ export interface IRTextNode extends IRBase {
   alignV: 'TOP' | 'CENTER' | 'BOTTOM';
   paragraphSpacing: number;
   runs: IRTextRun[];
+  strokes?: IRStroke[];
+  /** Per paragraph: left indent and the hanging width of its list marker, in points. Absent without lists. */
+  lists?: { indent: number; marker: number }[];
+  /**
+   * Letter shapes as Figma draws them, in artboard space, colored like the given run.
+   * geometry is IRGeometry[] as a JSON string, so the builder only parses it when a font is missing.
+   */
+  outlines?: { run: number; geometry: string }[];
+  /** Exact box around the letters in Figma; live text is moved to match it. */
+  ink?: IRRect;
 }
 
 export type IRNode = IRGroupNode | IRRectNode | IRPathNode | IRTextNode;

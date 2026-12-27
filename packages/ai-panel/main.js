@@ -31,6 +31,9 @@ function extensionPath() {
 
 const BUILDER = path.join(extensionPath(), 'jsx', 'builder.jsx').replace(/\\/g, '/');
 
+// The Figma plugin compares this with the version it needs and asks for an update.
+const VERSION = (/ExtensionBundleVersion="([^"]+)"/.exec(fs.readFileSync(path.join(extensionPath(), 'CSXS', 'manifest.xml'), 'utf8')) || [])[1];
+
 function evalScript(code) {
   return new Promise((resolve) => window.__adobe_cep__.evalScript(code, resolve));
 }
@@ -101,7 +104,7 @@ function authorized(req) {
 
 let queue = Promise.resolve();
 
-async function build(body) {
+async function build(body, saveAi = false) {
   const doc = JSON.parse(body.toString('utf8'));
   doc.assetDir = ASSETS.replace(/\\/g, '/');
   const json = JSON.stringify(doc).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
@@ -110,11 +113,12 @@ async function build(body) {
 
   log(`Building ${doc.artboards.length} artboard(s)…`);
   const started = Date.now();
-  const out = await evalScript(`$.evalFile(${JSON.stringify(BUILDER)}, 0); f2aBuild(${JSON.stringify(file.replace(/\\/g, '/'))});`);
+  const out = await evalScript(`$.evalFile(${JSON.stringify(BUILDER)}, 0); f2aBuild(${JSON.stringify(file.replace(/\\/g, '/'))}, ${saveAi});`);
   fs.unlink(file, () => {});
   if (!out || out === 'EvalScript error.') throw new Error('ExtendScript error');
   const result = JSON.parse(out);
-  log(result.ok ? `Done in ${((Date.now() - started) / 1000).toFixed(1)} s: ${result.created} objects` : `Error: ${result.error}`);
+  if (result.cancelled) log('Save cancelled');
+  else log(result.ok ? `Done in ${((Date.now() - started) / 1000).toFixed(1)} s: ${result.created} objects` : `Error: ${result.error}`);
   return result;
 }
 
@@ -183,7 +187,7 @@ async function handle(req, res) {
 
   try {
     if (req.method === 'GET' && req.url === '/ping') {
-      return send(res, 200, { ok: true, app: 'illustrator', token });
+      return send(res, 200, { ok: true, app: 'illustrator', version: VERSION, token });
     }
 
     if (!authorized(req)) return send(res, 401, { ok: false, error: 'missing or invalid token' });
@@ -196,9 +200,9 @@ async function handle(req, res) {
       return send(res, 200, { ok: true });
     }
 
-    if (req.method === 'POST' && req.url === '/build') {
+    if (req.method === 'POST' && (req.url === '/build' || req.url === '/save-ai')) {
       const body = await readBody(req);
-      const job = queue.then(() => build(body));
+      const job = queue.then(() => build(body, req.url === '/save-ai'));
       queue = job.catch(() => {});
       return send(res, 200, await job);
     }

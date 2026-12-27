@@ -11,7 +11,7 @@ npm run typecheck
 npm run pack:zxp
 ```
 
-`dist/Manifest-0.1.1.zxp` is the Illustrator package (unsigned unless you sign it).
+`dist/Manifest-0.1.2.zxp` is the Illustrator package (unsigned unless you sign it).
 
 ## 2. Sign the ZXP (required for strangers)
 
@@ -56,15 +56,17 @@ Desktop is the supported client. Figma web may be blocked by Private Network Acc
 After the `.zxp` is signed:
 
 ```bash
-gh release create v0.1.1 dist/Manifest-0.1.1.zxp --title "Manifest 0.1.1" --notes-file docs/community-listing.md
+gh release create v0.1.2 dist/Manifest-0.1.2.zxp --title "Manifest 0.1.2" --notes-file release-notes.md
 ```
 
 Attach the zxp only (not the unsigned zip) unless you are publishing a dev snapshot.
+
+When the plugin needs a newer panel, raise `MIN_PANEL` in `packages/figma-plugin/src/links.ts` to that panel's version. Users with an older panel then see an update notice.
 
 ## 5. What to tell users
 
 - Figma desktop + Illustrator 2022+ on the **same** computer
 - Illustrator must be running so the background Manifest service can listen
-- Fonts must be installed in Illustrator
+- Fonts must be installed in Illustrator for editable text; without them the text arrives as outlines
 - Bleed is written with a documented `.ai` patch; if a future Illustrator build breaks it, set bleed by hand
 - CEP will not last forever — see [roadmap.md](roadmap.md)

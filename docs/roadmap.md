@@ -4,6 +4,8 @@
 
 - Invisible CEP service (`com.davidflow.manifest.service`) starts with Illustrator so the panel does not have to stay open
 - Linear and radial gradient fills
+- Text outlines from Figma geometry; live text in a font Illustrator lacks arrives as outlines
+- Lists, outside text strokes, baseline matching, masks made of several shapes
 - Inside / outside strokes (double-width + clip / send-to-back)
 - Save / Import `.manifest`, session token, English UI + Serbian locale
 

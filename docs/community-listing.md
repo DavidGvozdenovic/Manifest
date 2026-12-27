@@ -17,8 +17,9 @@ Download the Illustrator panel (`.zxp`) from the project’s GitHub Releases and
 - Artboards from frames, with bleed from a slice named **Trimbox** or a manual mm value
 - Live text with character styles, embedded photos, vectors, clips, and fade masks
 - CMYK and spot swatches, with an on-screen proof from Illustrator’s color settings
+- Text outlines come from Figma, so a missing font in Illustrator does not change the letters
 - Linear and radial gradients; inside / outside strokes
-- **Save .manifest** when Illustrator is closed — import the file from the Manifest panel later
+- **Download ZIP** builds an editable AI document via the included Illustrator script. **Save PDF** exports directly from Figma.
 
 ## What you do not get (yet)
 
@@ -35,4 +36,4 @@ The plugin contacts `http://localhost:7531` on your machine to build the file in
 1. Start Illustrator (leave it running).
 2. Select one or more frames in Figma.
 3. Run **Manifest**.
-4. Review colors, then **Send to Illustrator** — or **Save .manifest**.
+4. Open **Review** to save a PDF, send to the connected Illustrator panel, or download the Illustrator project when the panel is offline.

@@ -257,6 +257,27 @@ var F2A = (function () {
     return result;
   }
 
+  function makeGradient(stops, type) {
+    var gr = doc.gradients.add();
+    gr.type = type;
+    while (gr.gradientStops.length < stops.length) gr.gradientStops.add();
+    var i, gs;
+    for (i = 0; i < stops.length; i++) {
+      gs = gr.gradientStops[i];
+      gs.rampPoint = Math.max(0, Math.min(100, stops[i].position * 100));
+      if (i > 0 && gs.rampPoint <= gr.gradientStops[i - 1].rampPoint) gs.rampPoint = Math.min(100, gr.gradientStops[i - 1].rampPoint + 0.1);
+      gs.color = rawColor({ type: 'solid', color: stops[i].color, opacity: stops[i].opacity, cmyk: stops[i].cmyk });
+      try {
+        gs.opacity = Math.max(0, Math.min(100, stops[i].opacity * 100));
+      } catch (e) {}
+    }
+    while (gr.gradientStops.length > stops.length) gr.gradientStops[gr.gradientStops.length - 1].remove();
+    var gc = new GradientColor();
+    gc.gradient = gr;
+    return gc;
+  }
+
+  /** Linear fill along the Figma direction. Radial fills go through radialDisc. */
   function setGradientFill(item, paint) {
     var stops = paint.stops || [];
     if (stops.length < 2) {
@@ -269,47 +290,23 @@ var F2A = (function () {
     var len = Math.sqrt(ddx * ddx + ddy * ddy);
     if (len < EPS) len = 1;
     var angle = (Math.atan2(ddy, ddx) * 180) / Math.PI;
-    var linear = paint.type !== 'radial';
     // Illustrator ignores GradientColor.angle and always paints left to right across the object.
     // Turn the object so that direction is horizontal, apply the fill, then turn it back with the fill.
     var turned = false;
-    if (linear && Math.abs(angle) > 0.05) {
+    if (Math.abs(angle) > 0.05) {
       try {
         item.rotate(-angle, true, true, true, true, Transformation.DOCUMENTORIGIN);
         turned = true;
       } catch (eTurn) {}
     }
-    if (linear) {
-      var box = item.geometricBounds;
-      var theta = turned ? -angle * Math.PI / 180 : 0;
-      var startX = x0 * Math.cos(theta) - y0 * Math.sin(theta);
-      var span = box[2] - box[0];
-      if (span > EPS) stops = fitLinearStops(stops, (box[0] - startX) / len, span / len);
-    }
-    var gr = doc.gradients.add();
-    gr.type = paint.type === 'radial' ? GradientType.RADIAL : GradientType.LINEAR;
-    while (gr.gradientStops.length < stops.length) gr.gradientStops.add();
-    var i, gs, stopPaint;
-    for (i = 0; i < stops.length; i++) {
-      gs = gr.gradientStops[i];
-      gs.rampPoint = Math.max(0, Math.min(100, stops[i].position * 100));
-      if (i > 0 && gs.rampPoint <= gr.gradientStops[i - 1].rampPoint) gs.rampPoint = Math.min(100, gr.gradientStops[i - 1].rampPoint + 0.1);
-      stopPaint = { type: 'solid', color: stops[i].color, opacity: stops[i].opacity, cmyk: stops[i].cmyk };
-      gs.color = rawColor(stopPaint);
-      try {
-        gs.opacity = Math.max(0, Math.min(100, stops[i].opacity * 100));
-      } catch (e) {}
-    }
-    while (gr.gradientStops.length > stops.length) gr.gradientStops[gr.gradientStops.length - 1].remove();
-    var gc = new GradientColor();
-    gc.gradient = gr;
-    if (!linear) {
-      gc.origin = [x0, y0];
-      gc.length = len;
-      gc.angle = angle;
-    }
+    var box = item.geometricBounds;
+    var theta = turned ? -angle * Math.PI / 180 : 0;
+    var startX = x0 * Math.cos(theta) - y0 * Math.sin(theta);
+    var span = box[2] - box[0];
+    if (span > EPS) stops = fitLinearStops(stops, (box[0] - startX) / len, span / len);
+    var gc = makeGradient(stops, GradientType.LINEAR);
     var t = styleTargets(item);
-    for (i = 0; i < t.length; i++) {
+    for (var i = 0; i < t.length; i++) {
       t[i].filled = true;
       t[i].fillColor = gc;
     }
@@ -318,6 +315,51 @@ var F2A = (function () {
         item.rotate(angle, true, true, true, true, Transformation.DOCUMENTORIGIN);
       } catch (eBack) {}
     }
+  }
+
+  /**
+   * Radial fill. Illustrator ignores the center and radius given to a script and fits the gradient to
+   * the object, so the gradient goes on a disc of the right size and place, clipped by the shape.
+   */
+  function radialDisc(container, paint, bounds) {
+    var cx = X(paint.from[0]), cy = Y(paint.from[1]);
+    var ax = X(paint.to[0]) - cx, ay = Y(paint.to[1]) - cy;
+    var bx = -ay, by = ax;
+    if (paint.side) {
+      bx = X(paint.side[0]) - cx;
+      by = Y(paint.side[1]) - cy;
+    }
+    var det = ax * by - ay * bx, reach = 1, i;
+    if (Math.abs(det) < EPS) return null;
+    // Grow the disc until it covers the shape; the last color continues outward as in Figma.
+    for (i = 0; i < 4; i++) {
+      var px = bounds[i % 2 ? 2 : 0] - cx, py = bounds[i < 2 ? 1 : 3] - cy;
+      var u = (px * by - py * bx) / det, v = (ax * py - ay * px) / det;
+      reach = Math.max(reach, Math.sqrt(u * u + v * v) * 1.001);
+    }
+    var stops = [];
+    for (i = 0; i < paint.stops.length; i++) {
+      var s = paint.stops[i];
+      stops.push({ position: s.position / reach, color: s.color, opacity: s.opacity, cmyk: s.cmyk });
+    }
+    var disc = container.pathItems.ellipse(100, -100, 200, 200);
+    disc.stroked = false;
+    disc.filled = true;
+    disc.fillColor = makeGradient(stops, GradientType.RADIAL);
+    var m = app.getIdentityMatrix();
+    m.mValueA = ax * reach / 100;
+    m.mValueB = ay * reach / 100;
+    m.mValueC = bx * reach / 100;
+    m.mValueD = by * reach / 100;
+    m.mValueTX = cx;
+    m.mValueTY = cy;
+    disc.transform(m, true, true, true, true, 1, Transformation.DOCUMENTORIGIN);
+    return disc;
+  }
+
+  function hasRadial(paints) {
+    for (var i = 0; i < paints.length; i++) if (paints[i].type === 'radial' && paints[i].stops.length > 1) return true;
+    return false;
   }
 
   function applyFill(item, paint) {
@@ -425,7 +467,7 @@ var F2A = (function () {
       stroke = { paint: stroke.paint, weight: stroke.weight, align: 'CENTER', cap: stroke.cap, join: stroke.join, miterLimit: stroke.miterLimit, dashes: stroke.dashes };
     }
 
-    if (!hasImage(fills) && solidFills.length + gradientFills.length <= 1 && (!stroke || stroke.align === 'CENTER')) {
+    if (!hasImage(fills) && !hasRadial(fills) && solidFills.length + gradientFills.length <= 1 && (!stroke || stroke.align === 'CENTER')) {
       var item = drawShape(container, shape);
       var fill = gradientFills[0] || solidFills[0] || null;
       applyFill(item, fill);
@@ -452,17 +494,21 @@ var F2A = (function () {
     var outer = stroke ? container.groupItems.add() : container;
     var clip = outer.groupItems.add();
     clip.name = name;
+    var mask = drawShape(clip, shape);
     for (var i = 0; i < fills.length; i++) {
       var p = fills[i];
       if (p.type === 'image') placeImage(clip, p, name);
       else {
-        var layer = drawShape(clip, shape);
-        applyFill(layer, p);
-        setStroke(layer, null, name);
+        var layer = null;
+        if (hasRadial([p])) layer = radialDisc(clip, p, mask.geometricBounds);
+        if (!layer) {
+          layer = drawShape(clip, shape);
+          applyFill(layer, p);
+          setStroke(layer, null, name);
+        }
         if (p.opacity < 1) layer.opacity = p.opacity * 100;
       }
     }
-    var mask = drawShape(clip, shape);
     makeClipping(clip, mask);
     if (!stroke) return clip;
 
@@ -501,6 +547,7 @@ var F2A = (function () {
     try {
       mask.zOrder(ZOrderMethod.BRINGTOFRONT);
     } catch (e0) {}
+    if (t.length > 1 && clipWithCompound(group)) return;
     try {
       for (i = 0; i < t.length; i++) t[i].clipping = true;
       group.clipped = true;
@@ -510,13 +557,44 @@ var F2A = (function () {
     }
   }
 
+  /**
+   * Scripts can only turn a single path into a mask. For letters, rings and other compound shapes
+   * use the same command as Object > Clipping Mask > Make, which needs everything selected.
+   */
+  function clipWithCompound(group) {
+    var states = [], i, item, done = false;
+    try {
+      app.selection = null;
+      for (i = 0; i < group.pageItems.length; i++) {
+        item = group.pageItems[i];
+        states.push({ item: item, hidden: item.hidden, locked: item.locked });
+        item.locked = false;
+        item.hidden = false;
+      }
+      for (i = 0; i < states.length; i++) states[i].item.selected = true;
+      app.executeMenuCommand('makeMask');
+      done = group.clipped;
+    } catch (e) {}
+    try { app.selection = null; } catch (e1) {}
+    for (i = 0; i < states.length; i++) {
+      try {
+        if (states[i].hidden) states[i].item.hidden = true;
+        if (states[i].locked) states[i].item.locked = true;
+      } catch (e2) {}
+    }
+    return done;
+  }
+
   // ---------- text ----------
 
   function normFont(s) {
     return String(s).toLowerCase().replace(/[\s\-_]/g, '');
   }
 
-  /** Maps family|style to PostScript names; TextFont objects go stale while fonts load, so they are not cached. */
+  /**
+   * Maps a font to its PostScript name; TextFont objects go stale while fonts load, so they are not cached.
+   * Figma and Illustrator split "Loos ExtraWide Black" differently, so family and style are also joined.
+   */
   function buildFontIndex() {
     fontIndex = {};
     var fonts = app.textFonts;
@@ -524,22 +602,30 @@ var F2A = (function () {
       var f = fonts[i];
       var key = normFont(f.family) + '|' + normFont(f.style);
       if (!fontIndex[key]) fontIndex[key] = f.name;
+      key = normFont(f.family + f.style);
+      if (!fontIndex[key]) fontIndex[key] = f.name;
     }
+  }
+
+  /** PostScript name of exactly this font, or null when Illustrator does not have it. */
+  function exactFont(family, style) {
+    if (!fontIndex) buildFontIndex();
+    return fontIndex[normFont(family) + '|' + normFont(style)] || fontIndex[normFont(family + style)] || null;
   }
 
   var missingFonts = {};
 
-  /** Returns the PostScript name of the closest installed font, or null. */
+  /** The exact font, or the closest installed one after a warning. */
   function findFont(family, style) {
-    if (!fontIndex) buildFontIndex();
-    var name = fontIndex[normFont(family) + '|' + normFont(style)];
+    var name = exactFont(family, style);
     if (name) return name;
     var key = family + ' ' + style;
+    var close = fontIndex[normFont(family) + '|regular'] || null;
     if (!missingFonts[key]) {
       missingFonts[key] = true;
-      warn('Font missing in Illustrator: ' + key);
+      warn('Font ' + key + ' is not available in Illustrator; text uses ' + (close || 'the default font') + ' instead');
     }
-    return fontIndex[normFont(family) + '|regular'] || null;
+    return close;
   }
 
   var failedFonts = {};
@@ -554,10 +640,45 @@ var F2A = (function () {
         $.sleep(150);
       }
     }
-    if (!failedFonts[name]) {
-      failedFonts[name] = true;
-      warn('Font ' + name + ' could not be applied to some text (Illustrator still loading fonts?)');
+    failedFonts[name] = true;
+  }
+
+  var outlinedFonts = {};
+
+  /** First font of a text that Illustrator cannot show, or null. */
+  function unavailableFont(n) {
+    for (var i = 0; i < n.runs.length; i++) {
+      var run = n.runs[i];
+      if (/^\s*$/.test(n.characters.slice(run.start, run.end))) continue;
+      var name = exactFont(run.fontFamily, run.fontStyle);
+      if (!name || failedFonts[name]) return run.fontFamily + ' ' + run.fontStyle;
     }
+    return null;
+  }
+
+  /** Draws the letter shapes that came from Figma, so a missing font never changes the design. */
+  function buildOutlines(container, n) {
+    var g = container.groupItems.add();
+    var halo = [], i, j;
+    var strokes = n.strokes || [], rest = [];
+    for (i = 0; i < strokes.length; i++) {
+      var s = strokes[i];
+      if (s.align === 'OUTSIDE') {
+        halo.push({ paint: s.paint, weight: s.weight * 2, align: 'CENTER', cap: s.cap, join: s.join, miterLimit: s.miterLimit, dashes: s.dashes });
+      } else rest.push(s);
+    }
+    var parts = [];
+    for (i = 0; i < n.outlines.length; i++) parts.push(eval('(' + n.outlines[i].geometry + ')'));
+    if (halo.length) {
+      for (i = 0; i < parts.length; i++) paintedShape(g, { geometry: parts[i] }, [], halo, n.name).name = n.name + ' \u00B7 stroke';
+    }
+    for (i = 0; i < parts.length; i++) {
+      var run = n.runs[n.outlines[i].run];
+      if (!run || !run.fill) continue;
+      if (rest.length) paintedShape(g, { geometry: parts[i] }, [run.fill], rest, n.name);
+      else for (j = 0; j < parts[i].length; j++) paintedShape(g, { geometry: [parts[i][j]] }, [run.fill], [], n.name);
+    }
+    return g;
   }
 
   /** Ascent and descent of a font at a size, measured from a temporary point text. */
@@ -601,6 +722,21 @@ var F2A = (function () {
 
   var JUSTIFY = { LEFT: 'LEFT', CENTER: 'CENTER', RIGHT: 'RIGHT', JUSTIFIED: 'FULLJUSTIFYLASTLINELEFT' };
 
+  /** Live text, or Figma's letter shapes when a font is unavailable and the user wants the look kept. */
+  function buildTextOrOutlines(container, n) {
+    var keepLook = n.outlines && n.outlines.length && opts.missingFont !== 'substitute';
+    var missing = keepLook ? unavailableFont(n) : null;
+    if (!missing) {
+      var live = buildText(container, n);
+      // A listed font can still refuse to load; Illustrator then silently leaves its default font.
+      missing = keepLook ? unavailableFont(n) : null;
+      if (!missing || !live) return live;
+      live.remove();
+    }
+    outlinedFonts[missing] = (outlinedFonts[missing] || 0) + 1;
+    return buildOutlines(container, n);
+  }
+
   function buildText(container, n) {
     var runs = n.runs, i;
     if (!runs.length) return null;
@@ -630,12 +766,11 @@ var F2A = (function () {
     } else {
       // Extra height keeps the last line from going overset when Illustrator metrics differ slightly.
       // TRUNCATE and NONE stay in the box; HEIGHT gets slack so the last line is not overset.
-      var slack = n.autoResize === 'HEIGHT' ? lineHeight : 0;
+      var slack = n.autoResize === 'HEIGHT' || n.alignV !== 'TOP' ? lineHeight : 0;
       var box = container.pathItems.rectangle(Y(r.y), X(r.x), r.w, r.h + slack);
       tf = container.textFrames.areaText(box);
       tf.firstBaseline = FirstBaselineType.BASELINEFIXED;
       tf.firstBaselineMin = baseline;
-      if (n.autoResize === 'NONE' && n.alignV !== 'TOP') warn(n.name + ': vertical text alignment ' + n.alignV + ' is not transferred');
     }
     tf.contents = prepared.contents;
     setFont(tf.story.textRange.characterAttributes, firstFont);
@@ -663,15 +798,23 @@ var F2A = (function () {
         var rm = fontMetrics(container, font, run.fontSize);
         ca.leading = rm.ascent + rm.descent;
       }
-      if (run.fill) {
-        ca.fillColor = paintColor(run.fill);
-        if (run.fill.opacity < 1) warn(n.name + ': text color opacity is not transferred');
-      }
+      if (run.fill) ca.fillColor = paintColor(run.fill);
+      else ca.fillColor = new NoColor();
       if (run.textCase === 'UPPER') ca.capitalization = FontCapsOption.ALLCAPS;
       else if (run.textCase === 'SMALL_CAPS' || run.textCase === 'SMALL_CAPS_FORCED') ca.capitalization = FontCapsOption.SMALLCAPS;
       if (run.decoration === 'UNDERLINE') ca.underline = true;
       if (run.decoration === 'STRIKETHROUGH') ca.strikeThrough = true;
     }
+    if (n.lists) indentLists(tf, prepared.contents, n.lists);
+    if (!n.textPath) autoLeading(tf, n, prepared.contents);
+    if (!point && !n.textPath && n.autoResize === 'NONE' && n.alignV !== 'TOP') {
+      var paragraphs = prepared.contents.split('\r').length;
+      var free = r.h - tf.lines.length * lineHeight - (paragraphs - 1) * (n.paragraphSpacing || 0);
+      if (n.alignV === 'CENTER') free = free / 2;
+      // Text taller than its box cannot start above it, so it stays at the top.
+      if (free > 0) tf.firstBaselineMin = baseline + free;
+    }
+    textOpacity(tf, n);
 
     var m = n.matrix;
     if (!n.textPath && (Math.abs(m[1]) > EPS || Math.abs(m[2]) > EPS || m[0] < 0 || m[3] < 0)) {
@@ -687,7 +830,116 @@ var F2A = (function () {
         tf.translate(before[0] - after[0], before[1] - after[1]);
       }
     }
-    return tf;
+    if (n.ink && !n.textPath && !unavailableFont(n)) alignInk(tf, n);
+    return strokeText(container, tf, n);
+  }
+
+  /**
+   * Figma's automatic line height comes from tables a script cannot read, and it is a whole number.
+   * The height of a text that hugs its lines gives it back exactly.
+   */
+  function autoLeading(tf, n, contents) {
+    if (n.autoResize !== 'WIDTH_AND_HEIGHT' && n.autoResize !== 'HEIGHT') return;
+    for (var i = 0; i < n.runs.length; i++) {
+      var run = n.runs[i];
+      if (run.lineHeight !== null || run.fontSize !== n.runs[0].fontSize || run.fontFamily !== n.runs[0].fontFamily) return;
+    }
+    var lines = tf.lines.length;
+    if (lines < 2) return;
+    var leading = (n.rect.h - (contents.split('\r').length - 1) * (n.paragraphSpacing || 0)) / lines;
+    if (Math.abs(leading - Math.round(leading)) > 0.02 || leading < n.runs[0].fontSize * 0.7 || leading > n.runs[0].fontSize * 2.5) return;
+    tf.story.textRange.characterAttributes.leading = Math.round(leading);
+  }
+
+  /** Moves live text so its letters land exactly where Figma draws them. Fonts report their baseline differently in the two apps. */
+  function alignInk(tf, n) {
+    var copy = null;
+    try {
+      copy = tf.duplicate().createOutline();
+      var b = copy.geometricBounds;
+      copy.remove();
+      copy = null;
+      var w = b[2] - b[0], h = b[1] - b[3], limit = n.runs[0].fontSize;
+      var left = X(n.ink.x), top = Y(n.ink.y), sx = 0, sy;
+      var m = n.matrix;
+      var upright = Math.abs(m[1]) < EPS && Math.abs(m[2]) < EPS && m[3] > 0;
+      if (Math.abs(w - n.ink.w) <= limit * 0.1 + n.ink.w * 0.01 && Math.abs(h - n.ink.h) <= limit * 0.1) {
+        sx = left + n.ink.w / 2 - (b[0] + b[2]) / 2;
+        sy = top - n.ink.h / 2 - (b[1] + b[3]) / 2;
+      } else if (upright) sy = top - b[1];
+      else return;
+      // A larger distance means the letters differ, not the metrics.
+      if (Math.abs(sx) > limit || Math.abs(sy) > limit) return;
+      tf.translate(sx, sy);
+    } catch (e) {
+      try { if (copy) copy.remove(); } catch (e1) {}
+    }
+  }
+
+  /** Hanging indents for list markers written as "marker TAB text". */
+  function indentLists(tf, contents, lists) {
+    var lines = contents.split('\r'), at = 0;
+    for (var i = 0; i < lines.length; i++) {
+      var list = lists[i];
+      if (list && list.indent && lines[i].length) {
+        var range = tf.story.textRange;
+        range.end = at + lines[i].length;
+        range.start = at;
+        var para = range.paragraphAttributes;
+        para.leftIndent = list.indent;
+        para.firstLineIndent = -list.marker;
+        var stop = new TabStopInfo();
+        stop.alignment = TabStopAlignment.Left;
+        stop.position = list.indent;
+        para.tabStops = [stop];
+      }
+      at += lines[i].length + 1;
+    }
+  }
+
+  /** Characters have no opacity of their own; one shared value can go on the whole text. */
+  function textOpacity(tf, n) {
+    var value = null;
+    for (var i = 0; i < n.runs.length; i++) {
+      var fill = n.runs[i].fill;
+      if (!fill) continue;
+      if (value === null) value = fill.opacity;
+      else if (Math.abs(value - fill.opacity) > EPS) {
+        warn(n.name + ': the text mixes color opacities; the first one was used');
+        break;
+      }
+    }
+    if (value !== null && value < 1) tf.opacity = value * 100;
+  }
+
+  /** Strokes on live text. An outside stroke is a second copy behind, so it never eats into the letters. */
+  function strokeText(container, tf, n) {
+    var strokes = n.strokes || [];
+    if (!strokes.length) return tf;
+    var item = tf, ca;
+    for (var i = strokes.length - 1; i >= 0; i--) {
+      var s = strokes[i];
+      if (s.align === 'OUTSIDE') {
+        if (item === tf) {
+          item = container.groupItems.add();
+          tf.move(item, ElementPlacement.PLACEATBEGINNING);
+        }
+        var back = tf.duplicate(item, ElementPlacement.PLACEATEND);
+        back.name = n.name + ' \u00B7 stroke';
+        back.opacity = s.paint.opacity * 100;
+        ca = back.story.textRange.characterAttributes;
+        ca.fillColor = new NoColor();
+        ca.strokeColor = paintColor(s.paint);
+        ca.strokeWeight = s.weight * 2;
+      } else {
+        if (s.align === 'INSIDE') warn(n.name + ': the inside text stroke is centered in Illustrator');
+        ca = tf.story.textRange.characterAttributes;
+        ca.strokeColor = paintColor(s.paint);
+        ca.strokeWeight = s.weight;
+      }
+    }
+    if (item !== tf) tf.name = n.name;
+    return item;
   }
 
   // ---------- nodes ----------
@@ -705,13 +957,14 @@ var F2A = (function () {
     if (n.type === 'group') item = buildGroup(container, n);
     else if (n.type === 'rect') item = paintedShape(container, { rect: n.rect, radii: n.radii }, n.fills, n.strokes, n.name);
     else if (n.type === 'path') item = paintedShape(container, { geometry: n.geometry }, n.fills, n.strokes, n.name);
-    else if (n.type === 'text') item = buildText(container, n);
+    else if (n.type === 'text') item = buildTextOrOutlines(container, n);
     else {
       warn('Unknown node type ' + n.type);
       return;
     }
     if (!item) return;
-    if (n.type === 'text' && opts.outlineText) {
+    // Current plugins send letter shapes instead of text. This is only for documents saved by older ones.
+    if (n.type === 'text' && opts.outlineText && item.typename === 'TextFrame') {
       try { item = item.createOutline(); }
       catch (e) { warn(n.name + ': could not outline text; kept editable text'); }
     }
@@ -852,22 +1105,39 @@ var F2A = (function () {
     }
   }
 
-  /** Lays artboards out in rows so they fit Illustrator's canvas; returns trim positions. */
-  function layout(artboards) {
-    var GAP = 60, MAX_ROW = 7000;
-    var x = 0, y = 0, rowH = 0, out = [];
-    for (var i = 0; i < artboards.length; i++) {
-      var t = artboards[i].trim;
-      if (x > 0 && x + t.w > MAX_ROW) {
-        x = 0;
-        y += rowH + GAP;
-        rowH = 0;
-      }
-      out.push({ x: x, y: y });
-      x += t.w + GAP;
-      rowH = Math.max(rowH, t.h);
+  // Pack in page order around the center of the initial artboard (the canvas center).
+  function layout(artboards, initialRect) {
+    var gap = 60, areas = [], bestSize = Infinity, best, cols, i;
+    for (i = 0; i < artboards.length; i++) {
+      areas.push(artboardArea(artboards[i]));
     }
-    return out;
+    for (cols = 1; cols <= areas.length; cols++) {
+      var x = 0, y = 0, rowH = 0, width = 0, positions = [];
+      for (i = 0; i < areas.length; i++) {
+        if (i && i % cols === 0) {
+          x = 0;
+          y += rowH + gap;
+          rowH = 0;
+        }
+        var area = areas[i], trim = artboards[i].trim;
+        positions.push({ x: x + trim.x - area.x, y: y + trim.y - area.y });
+        width = Math.max(width, x + area.w);
+        rowH = Math.max(rowH, area.h);
+        x += area.w + gap;
+      }
+      var height = y + rowH, size = Math.max(width, height);
+      if (size < bestSize) {
+        bestSize = size;
+        best = { w: width, h: height, positions: positions };
+      }
+    }
+    var left = (initialRect[0] + initialRect[2] - best.w) / 2;
+    var top = (-initialRect[1] - initialRect[3] - best.h) / 2;
+    for (i = 0; i < best.positions.length; i++) {
+      best.positions[i].x += left;
+      best.positions[i].y += top;
+    }
+    return best.positions;
   }
 
   function sortArtboards(list) {
@@ -911,13 +1181,22 @@ var F2A = (function () {
     if (!bleed.pageItems.length) bleed.remove();
   }
 
+  function placeArtboard(ab, index, pos) {
+    var rect = [pos.x, -pos.y, pos.x + ab.trim.w, -pos.y - ab.trim.h];
+    try {
+      var board = index === 0 ? doc.artboards[0] : doc.artboards.add(rect);
+      if (!index) board.artboardRect = rect;
+      board.name = ab.name;
+    } catch (e) {
+      throw new Error('Cannot place artboard ' + (index + 1) + ' (' + ab.name + ', ' +
+        ab.trim.w + ' x ' + ab.trim.h + ' pt): ' + e.message);
+    }
+  }
+
   function buildArtboard(ab, index, pos) {
+    doc.artboards.setActiveArtboardIndex(index);
     dx = pos.x - ab.trim.x;
     dy = pos.y - ab.trim.y;
-    var rect = [X(ab.trim.x), Y(ab.trim.y), X(ab.trim.x + ab.trim.w), Y(ab.trim.y + ab.trim.h)];
-    var board = index === 0 ? doc.artboards[0] : doc.artboards.add(rect);
-    board.artboardRect = rect;
-    board.name = ab.name;
 
     var layer = index === 0 ? doc.layers[0] : doc.layers.add();
     layer.name = ab.name;
@@ -959,18 +1238,18 @@ var F2A = (function () {
     }
   }
 
-  function build(path) {
+  function build(data, assetFolder) {
     warnings = [];
     created = 0;
     fontIndex = null;
     metricsCache = {};
     missingFonts = {};
     failedFonts = {};
+    outlinedFonts = {};
     swatches = {};
     pageFill = null;
-    var data = readJSON(path);
     opts = data.options;
-    assetDir = data.assetDir;
+    assetDir = assetFolder || data.assetDir;
     if (!data.artboards.length) throw new Error('No artboards in payload');
 
     var prevLevel = app.userInteractionLevel;
@@ -985,13 +1264,28 @@ var F2A = (function () {
         warn('Raster PPI could not be set (' + e.message + ')');
       }
       app.coordinateSystem = CoordinateSystem.DOCUMENTCOORDINATESYSTEM;
-      var positions = layout(artboards);
+      var positions = layout(artboards, doc.artboards[0].artboardRect);
+      try {
+        for (var p = 0; p < artboards.length; p++) placeArtboard(artboards[p], p, positions[p]);
+      } catch (placementError) {
+        doc.close(SaveOptions.DONOTSAVECHANGES);
+        throw placementError;
+      }
       for (var i = 0; i < artboards.length; i++) buildArtboard(artboards[i], i, positions[i]);
       doc.artboards.setActiveArtboardIndex(0);
+      for (var font in outlinedFonts) {
+        warn('Font ' + font + ' is not available in Illustrator: ' + outlinedFonts[font] +
+          ' text layer(s) kept their exact look as outlines. Install the font and send again for editable text.');
+      }
+      var anyOutlined = false;
+      for (var k in outlinedFonts) anyOutlined = true;
+      for (var failed in failedFonts) {
+        if (!anyOutlined) warn('Font ' + failed + ' could not be loaded by Illustrator');
+      }
     } finally {
       app.userInteractionLevel = prevLevel;
     }
-    return { ok: true, created: created, warnings: warnings, builderRevision: '2026-11-29.1' };
+    return { ok: true, created: created, warnings: warnings, builderRevision: '2026-12-27.1' };
   }
 
   // ---------- color preview ----------
@@ -1146,13 +1440,34 @@ var F2A = (function () {
   }
 
   return {
-    build: function (path) {
+    build: function (path, saveAi) {
       try {
-        return toJSON(build(path));
+        var data = readJSON(path);
+        var destination;
+        if (saveAi || data.output === 'save-ai') {
+          destination = File.saveDialog('Save Illustrator document', '*.ai');
+          if (!destination) return toJSON({ ok: true, cancelled: true });
+          if (!/\.ai$/i.test(destination.name)) {
+            destination = new File(destination.fsName + '.ai');
+            if (destination.exists && !confirm('Replace ' + destination.name + '?')) {
+              return toJSON({ ok: true, cancelled: true });
+            }
+          }
+        }
+        var result = build(data);
+        if (destination) {
+          var saveOptions = new IllustratorSaveOptions();
+          saveOptions.pdfCompatible = true;
+          saveOptions.embedLinkedFiles = true;
+          doc.saveAs(destination, saveOptions);
+          result.saved = destination.fsName;
+        }
+        return toJSON(result);
       } catch (e) {
         return toJSON({ ok: false, error: e.message + (e.line ? ' (line ' + e.line + ')' : ''), warnings: warnings || [] });
       }
     },
+    buildDocument: build,
     convert: function (json) {
       try {
         var res = convert(eval('(' + json + ')'));
@@ -1165,8 +1480,8 @@ var F2A = (function () {
   };
 })();
 
-function f2aBuild(path) {
-  return F2A.build(path);
+function f2aBuild(path, saveAi) {
+  return F2A.build(path, saveAi);
 }
 
 function f2aConvert(json) {

@@ -3,11 +3,14 @@ import type { BuildOptions, CMYK, IRDocument } from '@f2a/schema';
 import { applyColors, autoCmyk, collectColors, type AutoColor, type AutoMethod, type ColorOverride, type ColorUse } from './colors';
 import { fitAssetsToPpi, resizeLine } from './images';
 import { ppiLabel, t, type Locale } from './i18n';
-import { downloadBytes, zipStore } from './zip';
-import { formatMm, PAPERS, paperById, recommendPpi, type PageMeasure, type Ppi } from '../paper';
+import { downloadBytes } from './zip';
+import { detectPaper, formatMm, PAPERS, type PaperSize, recommendPpi, type PageMeasure, type Ppi } from '../paper';
 import mark from './mark.png';
+import { assemblePdf, type FramePdf } from './pdf';
+import { convertForPress } from './press';
+import { illustratorPackage } from './illustrator';
 
-import { RELEASES, SITE } from '../links';
+import { MIN_PANEL, RELEASES, SITE } from '../links';
 
 const SERVER = 'http://localhost:7531';
 
@@ -18,6 +21,8 @@ interface Asset {
 
 interface BuildResult {
   ok: boolean;
+  cancelled?: boolean;
+  saved?: string;
   created?: number;
   warnings?: string[];
   error?: string;
@@ -38,6 +43,7 @@ interface ConvertResult {
 interface Settings {
   options: BuildOptions;
   unit: 'mm' | 'in';
+  customPapers: PaperSize[];
   bleedValue: number;
   neutralsToK: boolean;
   autoMethod: AutoMethod;
@@ -46,7 +52,21 @@ interface Settings {
   overrides: Record<string, ColorOverride>;
 }
 
+const phases = {
+  frames: ['Preparing frames', 'Priprema frejmova'],
+  pages: ['Exporting PDF pages', 'Izvoz PDF stranica'],
+  merge: ['Assembling PDF pages', 'Spajanje PDF stranica'],
+  finish: ['Writing PDF', 'Upisivanje PDF-a'],
+  press: ['Converting to CMYK', 'Konverzija u CMYK'],
+  colors: ['Preparing colors', 'Priprema boja'],
+  images: ['Preparing images', 'Priprema slika'],
+  upload: ['Sending images', 'Slanje slika'],
+  build: ['Building Illustrator document', 'Izrada dokumenta u Illustratoru'],
+} as const;
+interface Progress { phase: keyof typeof phases; done?: number; total?: number }
 type PluginMessage =
+  | ({ type: 'progress' } & Progress)
+  | { type: 'pdf'; name: string; pages: FramePdf[]; press: boolean }
   | { type: 'selection'; count: number; names: string[]; pages: PageMeasure[] }
   | { type: 'settings'; settings: Partial<Settings> | null }
   | { type: 'payload'; doc: IRDocument; assets: Asset[] }
@@ -55,6 +75,7 @@ type PluginMessage =
 const DEFAULTS: Settings = {
   options: { colorMode: 'CMYK', trimboxFromSlice: true, bleedMm: null, paperFormat: 'auto', ppi: 300, embedImages: true },
   unit: 'mm',
+  customPapers: [],
   bleedValue: 3,
   neutralsToK: true,
   autoMethod: 'closest',
@@ -73,6 +94,14 @@ const openSite = (event: { preventDefault(): void; currentTarget: HTMLAnchorElem
   event.preventDefault();
   post({ type: 'open-site', url: event.currentTarget.href.replace(/\/$/, '') });
 };
+
+/** Panels before 0.1.2 do not report a version. */
+function isOutdated(version = '0') {
+  const have = version.split('.').map(Number);
+  const need = MIN_PANEL.split('.').map(Number);
+  const i = need.findIndex((n, k) => n !== (have[k] || 0));
+  return i >= 0 && (have[i] || 0) < need[i];
+}
 
 let sessionToken = '';
 
@@ -95,12 +124,15 @@ async function api<T>(route: string, body: unknown): Promise<T> {
 
 export function App() {
   const [newPaper, setNewPaper] = useState('A4');
+  const [draft, setDraft] = useState({ w: 85, h: 55, name: '' });
   const [landscape, setLandscape] = useState(false);
   const [online, setOnline] = useState(false);
+  const [outdated, setOutdated] = useState(false);
   const [selection, setSelection] = useState<{ count: number; names: string[]; pages: PageMeasure[] }>({ count: 0, names: [], pages: [] });
   const [settings, setSettings] = useState<Settings>(DEFAULTS);
   const [loaded, setLoaded] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState<Progress>({ phase: 'frames' });
   const [log, setLog] = useState<string[]>([]);
   const [pending, setPending] = useState<{ doc: IRDocument; assets: Asset[] } | null>(null);
   const [colors, setColors] = useState<ColorUse[]>([]);
@@ -117,7 +149,10 @@ export function App() {
   const tr = (key: Parameters<typeof t>[1]) => t(locale, key);
 
   const page = selection.pages[0];
-  const detected = page?.paper ?? null;
+  const catalog = [...PAPERS, ...settings.customPapers];
+  const paperById = (id: string) => catalog.find(p => p.id === id);
+  const detected = page ? (page.paper ?? detectPaper(page.wMm, page.hMm, settings.customPapers)?.id ?? null) : null;
+  const paperName = (id: string) => paperById(id)?.name ?? id;
   const trimPageId = options.trimboxFromSlice && page?.fromTrim ? page.id : null;
   useEffect(() => {
     if (trimPageId) setSettings(s => s.options.bleedMm === null ? s : {
@@ -128,19 +163,19 @@ export function App() {
   const measureW = activePaper?.w ?? page?.wMm ?? 210;
   const measureH = activePaper?.h ?? page?.hMm ?? 297;
   const rec = recommendPpi(measureW, measureH);
-  const mixed = new Set(selection.pages.map((p) => p.paper ?? 'custom'));
+  const mixed = new Set(selection.pages.map((p) => p.paper ?? detectPaper(p.wMm, p.hMm, settings.customPapers)?.name ?? 'custom'));
   const formatHint = !page
     ? tr('selectFrame')
     : options.paperFormat === 'auto'
       ? detected
-        ? `${tr('detected')}: ${detected} · ${formatMm(page.wMm, page.hMm)}${page.fromTrim ? ' (Trimbox)' : ''}${mixed.size > 1 ? ` · ${tr('mixed')} (${[...mixed].join(', ')})` : ''}`
+        ? `${tr('detected')}: ${paperName(detected)} · ${formatMm(page.wMm, page.hMm)}${page.fromTrim ? ' (Trimbox)' : ''}${mixed.size > 1 ? ` · ${tr('mixed')} (${[...mixed].join(', ')})` : ''}`
         : `${tr('notIso')} · ${formatMm(page.wMm, page.hMm)}${page.fromTrim ? ' (Trimbox)' : ''} ${tr('pickOrCustom')}`
       : options.paperFormat === 'custom'
         ? `${tr('custom')} · ${formatMm(page.wMm, page.hMm)}`
         : activePaper
           ? detected && detected !== activePaper.id
-            ? `${tr('manualPaper')} ${activePaper.id}, ${tr('inFigma')} ${detected} ${formatMm(page.wMm, page.hMm)} ${tr('artboardStays')}`
-            : `${tr('manualPaper')} ${activePaper.id} · ${formatMm(activePaper.w, activePaper.h)}`
+            ? `${tr('manualPaper')} ${paperName(activePaper.id)}, ${tr('inFigma')} ${detected} ${formatMm(page.wMm, page.hMm)} ${tr('artboardStays')}`
+            : `${tr('manualPaper')} ${paperName(activePaper.id)} · ${formatMm(activePaper.w, activePaper.h)}`
           : '';
   const append = (...lines: string[]) => setLog((l) => [...l, ...lines]);
   const update = (patch: Partial<Settings>) => setSettings((s) => ({ ...s, ...patch }));
@@ -150,7 +185,9 @@ export function App() {
     const o = overrides[hex] ?? {};
     const auto = autos[hex];
     return {
-      cmyk: o.cmyk ?? (auto ? autoCmyk(auto, neutralsToK, autoMethod) : ([0, 0, 0, 100] as CMYK)),
+      cmyk: o.cmyk ?? (auto ? autoCmyk(auto, neutralsToK, autoMethod) : ([0, 0, 0, 0] as CMYK)),
+      /** Illustrator calculates the values, so they are unknown until it connects. */
+      known: !!(o.cmyk || auto),
       spot: o.spot ?? false,
       name: o.name?.trim() || undefined,
       manual: !!o.cmyk,
@@ -167,18 +204,19 @@ export function App() {
   }
 
   useEffect(() => {
+    let misses = 0;
     const ping = async () => {
       try {
         const res = await fetch(`${SERVER}/ping`);
-        if (!res.ok) {
-          setOnline(false);
-          return;
-        }
-        const data = (await res.json()) as { ok?: boolean; token?: string };
+        const data = (await res.json()) as { ok?: boolean; token?: string; version?: string };
+        if (!res.ok || !data.ok) throw new Error('panel not ready');
         if (data.token) sessionToken = data.token;
-        setOnline(!!data.ok);
+        misses = 0;
+        setOutdated(isOutdated(data.version));
+        setOnline(true);
       } catch {
-        setOnline(false);
+        // One missed answer is not a disconnect; it would make the buttons flicker.
+        if (++misses > 1) setOnline(false);
       }
     };
     ping();
@@ -195,12 +233,34 @@ export function App() {
         const s = msg.settings ?? {};
         setSettings({ ...DEFAULTS, ...s, options: { ...DEFAULTS.options, ...s.options, trimboxFromSlice: true }, locale: s.locale === 'sr' ? 'sr' : s.locale === 'en' ? 'en' : DEFAULTS.locale });
         setLoaded(true);
+      } else if (msg.type === 'progress') {
+        setProgress(msg);
       } else if (msg.type === 'error') {
         append(`${t(settingsRef.current.locale, 'error')}: ${msg.message}`);
         setBusy(false);
       } else if (msg.type === 'payload') {
+        setProgress({ phase: 'colors' });
         await afterExportRef.current(msg.doc, msg.assets);
         setBusy(false);
+      } else if (msg.type === 'pdf') {
+        const lang = settingsRef.current.locale;
+        try {
+          const filename = (msg.name.replace(/[\\/:*?"<>|]+/g, '-').trim() || 'export') +
+            (msg.press ? ' - FOGRA51.pdf' : '.pdf');
+          setProgress({ phase: 'merge', done: 0, total: msg.pages.length });
+          const bytes = await assemblePdf(msg.pages, done => setProgress(done === msg.pages.length
+            ? { phase: 'finish' } : { phase: 'merge', done, total: msg.pages.length }));
+          let result = bytes;
+          if (msg.press) {
+            const report = (done: number) => setProgress({ phase: 'press', done, total: msg.pages.length });
+            report(0);
+            result = await convertForPress(bytes, report);
+          }
+          downloadBytes(filename, result, 'application/pdf');
+          append(`${t(lang, 'saved')} ${filename}`);
+        } catch (e) {
+          append(`${t(lang, 'saveFailed')}: ${e instanceof Error ? e.message : String(e)}`);
+        } finally { setBusy(false); }
       }
     };
     post({ type: 'ready' });
@@ -224,7 +284,7 @@ export function App() {
 
   useEffect(() => {
     if (!pending || !online) return;
-    const missing = colors.map((c) => ({ cmyk: effective(c.hex).cmyk, hex: c.hex })).filter((r) => !(proofKey(r.cmyk, r.hex) in proofs));
+    const missing = colors.filter((c) => effective(c.hex).known).map((c) => ({ cmyk: effective(c.hex).cmyk, hex: c.hex })).filter((r) => !(proofKey(r.cmyk, r.hex) in proofs));
     if (!missing.length) return;
     const id = setTimeout(async () => {
       try {
@@ -243,6 +303,14 @@ export function App() {
     return () => clearTimeout(id);
   }, [pending, colors, overrides, neutralsToK, autoMethod, autos, proofs, online]);
 
+  // Illustrator was opened while the review was already on screen: calculate the inks now.
+  useEffect(() => {
+    if (!online || busy || pending?.doc.options.colorMode !== 'CMYK' || Object.keys(autos).length) return;
+    setProgress({ phase: 'colors' });
+    setBusy(true);
+    prepareColors(pending.doc, pending.assets).finally(() => setBusy(false));
+  }, [online]);
+
   async function afterExport(doc: IRDocument, assets: Asset[]) {
     setPending({ doc, assets });
     setColors(collectColors(doc));
@@ -250,7 +318,6 @@ export function App() {
     setProofs({});
     if (doc.options.colorMode === 'CMYK') await prepareColors(doc, assets);
     else append(`${doc.artboards.length} artboard(s).`);
-    if (!onlineRef.current) append(tr('offlineHint'));
   }
   afterExportRef.current = afterExport;
 
@@ -271,7 +338,7 @@ export function App() {
     }
   }
 
-  async function send(doc: IRDocument, assets: Asset[]) {
+  async function send(doc: IRDocument, assets: Asset[], saveAi: boolean) {
     if (!onlineRef.current) {
       append(tr('sendNeedsPanel'));
       return;
@@ -280,6 +347,7 @@ export function App() {
       assets = assets.map((a) => ({ ...a }));
       const notes = await fitAssetsToPpi(doc, assets, doc.options.ppi ?? 300);
       for (const [i, asset] of assets.entries()) {
+        setProgress({ phase: 'upload', done: i, total: assets.length });
         const note = notes.find((n) => n.ref === asset.ref);
         append(`${tr('image')} ${i + 1}/${assets.length}: ${note ? resizeLine(note) : `${(asset.bytes.length / 1e6).toFixed(1)} MB`}`);
         const res = await fetch(`${SERVER}/asset/${asset.ref}`, {
@@ -290,7 +358,17 @@ export function App() {
         if (!res.ok) throw new Error(`upload ${asset.ref}: ${res.status}`);
       }
       append(tr('building'));
-      const result = await api<BuildResult>('/build', doc);
+      setProgress({ phase: 'build' });
+      if (saveAi) append(locale === 'sr' ? 'Izaberi gde da sačuvaš .ai fajl u Illustratoru.' : 'Choose where to save the .ai file in Illustrator.');
+      const result = await api<BuildResult>('/build', saveAi ? { ...doc, output: 'save-ai' } : doc);
+      if (result.cancelled) {
+        append(locale === 'sr' ? 'Čuvanje je otkazano.' : 'Save cancelled.');
+        return;
+      }
+      if (result.saved) append(result.saved);
+      else if (saveAi) append(locale === 'sr'
+        ? 'Dokument je otvoren u Illustratoru. Ova verzija panela zahteva File → Save As za čuvanje .ai fajla.'
+        : 'The document is open in Illustrator. With this panel version, choose File → Save As to save the .ai file.');
       const warnings = [...doc.warnings, ...(result.warnings ?? [])];
       append(`${tr('done')}: ${result.created} ${tr('objects')}`, ...warnings.map((w) => `⚠ ${w}`));
     } catch (e) {
@@ -299,17 +377,26 @@ export function App() {
   }
 
   function exportSelection() {
+    setProgress({ phase: 'frames', done: 0, total: selection.count });
     setBusy(true);
     setLog([`${tr('exporting')} ${selection.count} ${tr('frames')}`]);
     post({ type: 'export', options: settingsRef.current.options });
   }
 
-  async function sendWithColors() {
+  async function deliver(target: 'illustrator' | 'ai' | 'zip') {
     if (!pending) return;
+    setProgress({ phase: 'images' });
     setBusy(true);
     try {
       const doc = pending.doc.options.colorMode === 'CMYK' ? applyColors(pending.doc, exportColor) : pending.doc;
-      await send(doc, pending.assets);
+      if (target !== 'zip') {
+        await send(doc, pending.assets, target === 'ai');
+      } else {
+        const base = (doc.source.fileName || 'Manifest').replace(/[\\/:*?"<>|]+/g, '-');
+        downloadBytes(base + ' - Illustrator.zip', illustratorPackage(doc, pending.assets));
+        append(locale === 'sr' ? 'Raspakuj ZIP. U Illustratoru izaberi File → Scripts → Other Script i pokreni Create Illustrator document.jsx.' :
+          'Extract the ZIP. In Illustrator choose File → Scripts → Other Script and run Create Illustrator document.jsx.');
+      }
     } catch (e) {
       append(`${tr('error')}: ${e instanceof Error ? e.message : String(e)}`);
     } finally { setBusy(false); }
@@ -321,25 +408,6 @@ export function App() {
     const value = effective(hex);
     return { ...value, cmyk: overrides[hex]?.cmyk || autos[hex] ? value.cmyk : undefined,
       spot: overrides[hex]?.spot };
-  }
-
-  async function saveF2a() {
-    if (!pending) return;
-    setBusy(true);
-    try {
-      const doc = pending.doc.options.colorMode === 'CMYK' ? applyColors(pending.doc, exportColor) : pending.doc;
-      const files = [
-        { name: 'document.json', data: new TextEncoder().encode(JSON.stringify(doc)) },
-        ...pending.assets.map((asset) => ({ name: `assets/${asset.ref}`, data: asset.bytes })),
-      ];
-      const zip = zipStore(files);
-      const base = (doc.source.fileName || 'export').replace(/[\\/:*?"<>|]+/g, '-');
-      downloadBytes(`${base}.manifest`, zip);
-      append(`${tr('saved')} ${base}.manifest`);
-    } catch (e) {
-      append(`${tr('saveFailed')}: ${e instanceof Error ? e.message : String(e)}`);
-    }
-    setBusy(false);
   }
 
   function setInk(hex: string, index: number, raw: string) {
@@ -368,16 +436,23 @@ export function App() {
         </select>
       </label>
     </div>
-    <ol className="steps" aria-label={locale === 'sr' ? 'Koraci izvoza' : 'Export steps'}>
-      <li aria-current={!pending ? 'step' : undefined}>
-        <span className="step-number" aria-hidden="true">{pending ? '✓' : '1'}</span>
-        {locale === 'sr' ? 'Priprema' : 'Prepare'}
-      </li>
-      <li aria-current={pending ? 'step' : undefined}>
-        <span className="step-number" aria-hidden="true">2</span>
-        {locale === 'sr' ? 'Pregled i prenos' : 'Review & transfer'}
-      </li>
-    </ol>
+    {online && outdated && (
+      <div className="notice" role="status">
+        <strong>{tr('updateTitle')} {MIN_PANEL}</strong>
+        <span>{tr('updateText')}</span>
+        <a href={RELEASES} target="_blank" rel="noreferrer" onClick={openSite}>{tr('updateLink')} ↗</a>
+      </div>
+    )}
+    <div className="ppi step-switch" role="radiogroup" aria-label={locale === 'sr' ? 'Korak izvoza' : 'Export step'} data-selected={pending ? 1 : 0}>
+      <label className="ppi-option">
+        <input type="radio" name="export-step" checked={!pending} disabled={busy} onChange={() => setPending(null)} />
+        <span>{locale === 'sr' ? 'Priprema' : 'Prepare'}</span>
+      </label>
+      <label className="ppi-option">
+        <input type="radio" name="export-step" checked={!!pending} disabled={busy || !loaded || (!pending && !selection.count)} onChange={exportSelection} />
+        <span>{busy && !pending ? tr('preparing') : locale === 'sr' ? 'Pregled' : 'Review'}</span>
+      </label>
+    </div>
     </>
   );
   const credit = (
@@ -395,22 +470,13 @@ export function App() {
       ))}
     </div>
   );
-  const actions = (
-    <div className="row">
-      {pending && (
-        <button className="secondary" disabled={busy} onClick={() => setPending(null)}>
-          {tr('back')}
-        </button>
-      )}
-      <button className="secondary" disabled={busy || !pending} onClick={saveF2a}>
-        {busy ? tr('saving') : tr('saveF2a')}
-      </button>
-      <button className="grow" disabled={!online || busy || !pending} onClick={sendWithColors}>
-        {busy ? tr('sending') : tr('sendAi')}
-      </button>
-    </div>
+  const sr = locale === 'sr';
+  const progressBar = busy && (
+    <label className="export-progress">
+      <span>{phases[progress.phase][sr ? 1 : 0]} {progress.total ? `(${progress.done}/${progress.total})` : '…'}</span>
+      <progress value={progress.done} max={progress.total || 1} />
+    </label>
   );
-
   if (pending) {
     const showColors = pending.doc.options.colorMode === 'CMYK' && colors.length > 0;
     return (
@@ -441,6 +507,7 @@ export function App() {
                 {tr('allAuto')}
               </button>
             </div>
+            {!online && !Object.keys(autos).length && <div className="hint">{tr('inksLater')}</div>}
             <div className="colors">
               {colors.map((c) => {
                 const eff = effective(c.hex);
@@ -482,7 +549,7 @@ export function App() {
                       {eff.cmyk.map((v, i) => (
                         <label key={i} className={`ink ${eff.manual ? 'manual' : ''}`}>
                           <span>{INKS[i]}</span>
-                          <input type="number" min={0} max={100} step={1} value={v} onChange={(e) => setInk(c.hex, i, e.target.value)} />
+                          <input type="number" min={0} max={100} step={1} value={eff.known ? v : ''} placeholder="–" onChange={(e) => setInk(c.hex, i, e.target.value)} />
                         </label>
                       ))}
                     </div>
@@ -501,7 +568,37 @@ export function App() {
             </div>
           </>
         )}
-        {actions}
+        <section className="export-group">
+          <strong>Illustrator</strong>
+          {!online && (
+            <div className="notice" id="needs-illustrator">
+              <span>{tr('connectHint')}</span>
+              <a href={RELEASES} target="_blank" rel="noreferrer" onClick={openSite}>{tr('getPanel')} ↗</a>
+            </div>
+          )}
+          <button disabled={busy || !online} aria-describedby={online ? undefined : 'needs-illustrator'} onClick={() => deliver('illustrator')}>
+            {tr('sendAi')}
+          </button>
+          <button className="secondary" disabled={busy || !online} aria-describedby={online ? undefined : 'needs-illustrator'} onClick={() => deliver('ai')}>
+            {tr('saveAi')}
+          </button>
+        </section>
+        <section className="export-group">
+          <strong>{tr('withoutAi')}</strong>
+          <div className="row">
+            <button className="secondary grow" disabled={busy} onClick={() => {
+              setProgress({ phase: 'pages', done: 0, total: pending.doc.artboards.length });
+              setBusy(true);
+              setLog([sr ? 'Izvoz PDF-a…' : 'Exporting PDF…']);
+              post({ type: 'export-pdf', press: pending.doc.options.colorMode === 'CMYK' });
+            }}>{tr('savePdf')}</button>
+            <button className="secondary grow" disabled={busy} title={tr('zipTitle')} onClick={() => deliver('zip')}>{tr('saveZip')}</button>
+          </div>
+          <div className="hint">{pending.doc.options.colorMode === 'CMYK'
+            ? (sr ? 'PDF/X-4 · PSO Coated v3 (FOGRA51), premazni papir. PDF konvertuje boje iz Figme. Ručne CMYK i spot vrednosti šalju se u Illustrator.' : 'PDF/X-4 · PSO Coated v3 (FOGRA51), coated stock. PDF converts Figma colors. Manual CMYK and spot values apply to Illustrator transfer.')
+            : (sr ? 'PDF koristi RGB boje iz Figme.' : 'PDF uses Figma RGB colors.')}</div>
+        </section>
+        {progressBar}
         {logView}
         {credit}
       </div>
@@ -511,12 +608,30 @@ export function App() {
   const unit = settings.unit;
   const factor = unit === 'in' ? 25.4 : 1;
   const display = (mm: number) => Number((mm / factor).toFixed(unit === 'in' ? 4 : 2));
-  const presets = ['ISO A', 'ISO B', 'ANSI'].map(group => (
-    <optgroup key={group} label={group}>
-      {PAPERS.filter(p => group === 'ANSI' ? p.id.startsWith('ANSI') : p.id[0] === group.slice(-1) && !p.id.startsWith('ANSI')).map(p =>
-        <option key={p.id} value={p.id}>{p.id}{p.id === 'ANSI A' ? ' (Letter)' : p.id === 'ANSI B' ? ' (Tabloid)' : ''} · {display(p.w)} × {display(p.h)} {unit}</option>)}
-    </optgroup>
+  const manualSize = newPaper === 'manual-size';
+  const savedPaper = settings.customPapers.find(p => p.id === newPaper);
+  const validSize = [draft.w, draft.h].every(v => Number.isFinite(v) && v > 0 && v * 72 / 25.4 >= 0.01 && (v + 2 * settings.bleedValue) * 72 / 25.4 <= 100000);
+  const duplicate = settings.customPapers.some(p => p.name?.toLowerCase() === draft.name.trim().toLowerCase());
+  const groups: [string, PaperSize[]][] = [
+    ['ISO A', PAPERS.filter(p => /^A\d/.test(p.id))], ['ISO B', PAPERS.filter(p => /^B\d/.test(p.id))],
+    ['ANSI', PAPERS.filter(p => p.id.startsWith('ANSI'))],
+    [sr ? 'Ostali formati' : 'Miscellaneous', PAPERS.filter(p => p.group === 'misc')],
+    [sr ? 'Moji formati' : 'Custom presets', settings.customPapers],
+  ];
+  const miscNames: Record<string,string> = { 'Business card': 'Vizitkarta', 'Business card 90': 'Vizitkarta 90', 'DL flyer': 'DL flajer', 'Square invitation': 'Kvadratna pozivnica' };
+  const presets = groups.filter(([, papers]) => papers.length).map(([group, papers]) => (
+    <optgroup key={group} label={group}>{papers.map(p =>
+      <option key={p.id} value={p.id}>{p.name ?? (sr ? miscNames[p.id] : null) ?? p.id}{p.id === 'ANSI A' ? ' (Letter)' : p.id === 'ANSI B' ? ' (Tabloid)' : ''} · {display(p.w)} × {display(p.h)} {unit}</option>)}</optgroup>
   ));
+  function savePreset() {
+    if (!validSize || !draft.name.trim() || duplicate) return;
+    const preset = { ...draft, name: draft.name.trim(), id: 'user-' + Date.now().toString(36) };
+    const next = { ...settings, customPapers: [...settings.customPapers, preset] };
+    setSettings(next);
+    post({ type: 'save-settings', settings: next });
+    setNewPaper(preset.id);
+    setLandscape(preset.w > preset.h);
+  }
   const unitPicker = <select aria-label={locale === 'sr' ? 'Jedinica' : 'Unit'} value={unit} onChange={e => update({ unit: e.target.value === 'in' ? 'in' : 'mm' })}><option>mm</option><option>in</option></select>;
   const manualBleed = options.bleedMm !== null;
   const sides = trimPageId ? page?.bleedMm?.map(mm => display(mm).toLocaleString(locale, { maximumFractionDigits: 4 })) : null;
@@ -531,15 +646,23 @@ export function App() {
       <details className="print-create">
         <summary>{locale === 'sr' ? 'Novi frejm za štampu' : 'New print frame'}</summary>
         <div className="print-fields">
-          <label>{tr('format')}<select value={newPaper} onChange={e => setNewPaper(e.target.value)}>{presets}</select></label>
-          <label>{locale === 'sr' ? 'Orijentacija' : 'Orientation'}<select value={landscape ? 'h' : 'v'} onChange={e => setLandscape(e.target.value === 'h')}><option value="v">{locale === 'sr' ? 'Uspravno' : 'Portrait'}</option><option value="h">{locale === 'sr' ? 'Položeno' : 'Landscape'}</option></select></label>
+          <label>{tr('format')}<select value={newPaper} onChange={e => { const id = e.target.value; setNewPaper(id); const p = paperById(id); if (p) setLandscape(p.w > p.h); }}>{presets}<option value="manual-size">{sr ? 'Ručni unos…' : 'Custom size…'}</option></select></label>
+          {manualSize && <>
+            {(['w', 'h'] as const).map(axis => <label key={axis}>{axis === 'w' ? (sr ? 'Širina' : 'Width') : (sr ? 'Visina' : 'Height')} ({unit})
+              <input key={unit} type="number" min={0} step="any" defaultValue={display(draft[axis])} onChange={e => setDraft(d => ({ ...d, [axis]: Number(e.target.value) * factor }))} /></label>)}
+            <label>{sr ? 'Naziv preseta' : 'Preset name'}<input value={draft.name} onChange={e => setDraft({ ...draft, name: e.target.value })} /></label>
+            {duplicate && <span className="hint">{sr ? 'Ovaj naziv već postoji.' : 'This preset name is already in use.'}</span>}
+            <button className="secondary" disabled={!loaded || !validSize || !draft.name.trim() || duplicate} onClick={savePreset}>{sr ? 'Sačuvaj preset' : 'Save preset'}</button>
+          </>}
+          {!manualSize && <label>{locale === 'sr' ? 'Orijentacija' : 'Orientation'}<select value={landscape ? 'h' : 'v'} onChange={e => setLandscape(e.target.value === 'h')}><option value="v">{locale === 'sr' ? 'Uspravno' : 'Portrait'}</option><option value="h">{locale === 'sr' ? 'Položeno' : 'Landscape'}</option></select></label>}
           <div className="row"><span>{tr('bleed')}</span><span className="row"><input aria-label="Bleed" className="mm" type="number" min={0} max={100 / factor} step="any" value={display(settings.bleedValue)} onChange={e => update({ bleedValue: Math.min(100, Math.max(0, Number(e.target.value) * factor)) })}/>{unitPicker}</span></div>
-          <button disabled={!loaded} onClick={() => { setOption({ trimboxFromSlice: true, bleedMm: null, paperFormat: 'auto' }); post({ type: 'create-frame', paper: newPaper, landscape, bleed: settings.bleedValue }); }}>{locale === 'sr' ? 'Dodaj frejm' : 'Add frame'}</button>
+          <button disabled={!loaded || (manualSize && !validSize)} onClick={() => { setOption({ trimboxFromSlice: true, bleedMm: null, paperFormat: 'auto' }); post({ type: 'create-frame', paper: newPaper, landscape, size: manualSize ? { ...draft, name: draft.name.trim() || formatMm(draft.w, draft.h) } : savedPaper ? { name: savedPaper.name, w: landscape ? Math.max(savedPaper.w,savedPaper.h) : Math.min(savedPaper.w,savedPaper.h), h: landscape ? Math.min(savedPaper.w,savedPaper.h) : Math.max(savedPaper.w,savedPaper.h) } : undefined, bleed: settings.bleedValue }); }}>{locale === 'sr' ? 'Dodaj frejm' : 'Add frame'}</button>
         </div>
       </details>
 
       <div className="selection-card"><span className="eyebrow">{locale === 'sr' ? 'SELEKCIJA' : 'YOUR SELECTION'}</span><strong>{selection.count ? `${selection.count} ${locale === 'sr' ? 'frame-ova spremno' : 'frames ready'}` : locale === 'sr' ? 'Izaberi frame u Figmi' : 'Select a frame in Figma'}</strong><span title={selection.names.join(', ')}>{selection.names.join(' · ') || (locale === 'sr' ? 'Izaberi postojeći frejm ili dodaj novi iznad.' : 'Select an existing frame or add one above.')}</span></div>
 
+      <strong>{sr ? 'Podešavanja izvoza' : 'Export settings'}</strong>
       <label>
         {tr('colorMode')}
         <select value={options.colorMode} onChange={(e) => setOption({ colorMode: e.target.value as BuildOptions['colorMode'] })}>
@@ -604,18 +727,14 @@ export function App() {
       <div className="ppi-block">
         <div className="row">
           <span>PPI</span>
-          <div className="ppi">
-            {PPI_CHOICES.map((p) => (
-              <button
-                key={p}
-                type="button"
-                className={`ppi-btn ${options.ppi === p ? 'on' : ''} ${p === rec.ppi ? 'rec' : ''}`}
-                onClick={() => setOption({ ppi: p })}
-              >
-                {p}
-                <small>{ppiLabel(locale, p)}</small>
-                {p === rec.ppi && <em>{tr('recommended')}</em>}
-              </button>
+          <div className="ppi" role="radiogroup" aria-label="PPI" data-selected={PPI_CHOICES.indexOf(options.ppi)}>
+            {PPI_CHOICES.map(p => (
+              <label className="ppi-option" key={p} title={ppiLabel(locale, p)}>
+                <input type="radio" name="print-ppi" checked={options.ppi === p}
+                  aria-label={`${p} PPI · ${ppiLabel(locale, p)}${p === rec.ppi ? ' · ' + tr('recommended') : ''}`}
+                  onChange={() => setOption({ ppi: p })} />
+                <span>{p}</span>
+              </label>
             ))}
           </div>
         </div>
@@ -625,18 +744,27 @@ export function App() {
         </div>
       </div>
 
-      <label className="check">
-        <input type="checkbox" checked={!!options.outlineText} onChange={(e) => setOption({ outlineText: e.target.checked })} />
-        {locale === 'sr' ? 'Pretvori tekst u vektorske konture' : 'Convert text to outlines'}
+      <label>
+        {tr('text')}
+        <select
+          value={options.outlineText ? 'outline' : options.missingFont === 'substitute' ? 'substitute' : 'live'}
+          onChange={(e) => setOption({ outlineText: e.target.value === 'outline', missingFont: e.target.value === 'substitute' ? 'substitute' : 'outline' })}
+        >
+          <option value="live">{tr('textLive')}</option>
+          <option value="outline">{tr('textOutline')}</option>
+          <option value="substitute">{tr('textSubstitute')}</option>
+        </select>
       </label>
+      <div className="hint">{tr(options.outlineText ? 'textOutlineHint' : options.missingFont === 'substitute' ? 'textSubstituteHint' : 'textLiveHint')}</div>
       <label className="check">
         <input type="checkbox" checked={options.embedImages} onChange={(e) => setOption({ embedImages: e.target.checked })} />
         {tr('embedImages')}
       </label>
 
-      <button className="primary-action" disabled={!loaded || busy || selection.count === 0} onClick={exportSelection}>
-        {busy ? tr('preparing') : options.colorMode === 'CMYK' ? `${tr('prepareColors')} (${selection.count})` : `${tr('prepare')} (${selection.count})`}
+      <button disabled={!loaded || busy || !selection.count} onClick={exportSelection}>
+        {busy ? tr('preparing') : sr ? 'Dalje →' : 'Next →'}
       </button>
+      {progressBar}
       {logView}
       {credit}
     </div>

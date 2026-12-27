@@ -82,8 +82,8 @@ export function zipStore(files: { name: string; data: Uint8Array }[]): Uint8Arra
   return concat([...locals, central, u32(0x06054b50), u16(0), u16(0), u16(files.length), u16(files.length), u32(central.length), u32(offset), u16(0)]);
 }
 
-export function downloadBytes(filename: string, bytes: Uint8Array) {
-  const blob = new Blob([bytes as Uint8Array<ArrayBuffer>], { type: 'application/zip' });
+export function downloadBytes(filename: string, bytes: Uint8Array, type = 'application/zip') {
+  const blob = new Blob([bytes as Uint8Array<ArrayBuffer>], { type });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
