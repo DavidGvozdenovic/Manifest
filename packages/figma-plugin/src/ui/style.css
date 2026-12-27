@@ -306,6 +306,14 @@ input[type=checkbox] { accent-color: var(--accent); width: 14px; height: 14px; m
 .print-create summary::marker { color: var(--figma-color-text-secondary); }
 .print-fields { display: grid; gap: 9px; padding: 12px; border-top: 1px solid var(--line); }
 .print-fields button { justify-self: end; }
+.print-fields input[type='text'] { flex: 1; max-width: 260px; border: 1px solid var(--line); }
+.book-list { max-height: 340px; overflow-y: auto; border: 1px solid var(--line); border-radius: 4px; padding: 4px 8px; }
+.book-row { display: flex; align-items: center; gap: 6px; min-height: 26px; }
+.book-row .check { flex: 1; min-width: 0; }
+.book-row .check span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.book-row .check input { flex: none; }
+.book-row .icon { color: var(--figma-color-text, #f3f4f6); }
+.book-number { min-width: 24px; text-align: right; font-variant-numeric: tabular-nums; color: var(--figma-color-text-secondary, #a7adb6); }
 .app .selection-card { border-left: 2px solid var(--accent); padding-left: 10px; }
 .app .export-progress { display: grid; gap: 5px; }
 .export-progress progress { width: 100%; accent-color: var(--accent); }

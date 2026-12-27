@@ -9,6 +9,8 @@ import mark from './mark.png';
 import { assemblePdf, type FramePdf } from './pdf';
 import { convertForPress } from './press';
 import { illustratorPackage } from './illustrator';
+import { Versions } from './Versions';
+import type { BookNotice, BookState } from '../book-plan';
 
 import { MIN_PANEL, RELEASES, SITE } from '../links';
 
@@ -61,6 +63,7 @@ const phases = {
   colors: ['Preparing colors', 'Priprema boja'],
   images: ['Preparing images', 'Priprema slika'],
   upload: ['Sending images', 'Slanje slika'],
+  version: ['Copying pages', 'Kopiranje strana'],
   build: ['Building Illustrator document', 'Izrada dokumenta u Illustratoru'],
 } as const;
 interface Progress { phase: keyof typeof phases; done?: number; total?: number }
@@ -70,6 +73,7 @@ type PluginMessage =
   | { type: 'selection'; count: number; names: string[]; pages: PageMeasure[] }
   | { type: 'settings'; settings: Partial<Settings> | null }
   | { type: 'payload'; doc: IRDocument; assets: Asset[] }
+  | { type: 'book'; book: BookState | null; notice: BookNotice | null }
   | { type: 'error'; message: string };
 
 const DEFAULTS: Settings = {
@@ -132,6 +136,7 @@ export function App() {
   const [settings, setSettings] = useState<Settings>(DEFAULTS);
   const [loaded, setLoaded] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [book, setBook] = useState<{ book: BookState | null; notice: BookNotice | null }>({ book: null, notice: null });
   const [progress, setProgress] = useState<Progress>({ phase: 'frames' });
   const [log, setLog] = useState<string[]>([]);
   const [pending, setPending] = useState<{ doc: IRDocument; assets: Asset[] } | null>(null);
@@ -235,6 +240,9 @@ export function App() {
         if (s.options) delete (s.options as { missingFont?: unknown }).missingFont;
         setSettings({ ...DEFAULTS, ...s, options: { ...DEFAULTS.options, ...s.options, trimboxFromSlice: true }, locale: s.locale === 'sr' ? 'sr' : s.locale === 'en' ? 'en' : DEFAULTS.locale });
         setLoaded(true);
+      } else if (msg.type === 'book') {
+        setBook(msg);
+        setBusy(false);
       } else if (msg.type === 'progress') {
         setProgress(msg);
       } else if (msg.type === 'error') {
@@ -661,6 +669,14 @@ export function App() {
           <button disabled={!loaded || (manualSize && !validSize)} onClick={() => { setOption({ trimboxFromSlice: true, bleedMm: null, paperFormat: 'auto' }); post({ type: 'create-frame', paper: newPaper, landscape, size: manualSize ? { ...draft, name: draft.name.trim() || formatMm(draft.w, draft.h) } : savedPaper ? { name: savedPaper.name, w: landscape ? Math.max(savedPaper.w,savedPaper.h) : Math.min(savedPaper.w,savedPaper.h), h: landscape ? Math.min(savedPaper.w,savedPaper.h) : Math.max(savedPaper.w,savedPaper.h) } : undefined, bleed: settings.bleedValue }); }}>{locale === 'sr' ? 'Dodaj frejm' : 'Add frame'}</button>
         </div>
       </details>
+
+      <Versions {...book} sr={sr} busy={busy} request={(message) => {
+        if (message.type !== 'book-read') {
+          setProgress({ phase: message.type === 'book-create' ? 'version' : 'frames' });
+          setBusy(true);
+        }
+        post(message);
+      }} />
 
       <div className="selection-card"><span className="eyebrow">{locale === 'sr' ? 'SELEKCIJA' : 'YOUR SELECTION'}</span><strong>{selection.count ? `${selection.count} ${locale === 'sr' ? 'frame-ova spremno' : 'frames ready'}` : locale === 'sr' ? 'Izaberi frame u Figmi' : 'Select a frame in Figma'}</strong><span title={selection.names.join(', ')}>{selection.names.join(' · ') || (locale === 'sr' ? 'Izaberi postojeći frejm ili dodaj novi iznad.' : 'Select an existing frame or add one above.')}</span></div>
 

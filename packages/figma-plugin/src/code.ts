@@ -1,6 +1,8 @@
 import type { BuildOptions } from '@f2a/schema';
 import { detectPaper, mmToPt, paperById, ptToMm, type PageMeasure } from './paper';
 import { serializeSelection, type ExportFrame } from './serialize';
+import { createVersion, linkBook, readBook, updateBook } from './book';
+import { readingOrder, type BookNotice } from './book-plan';
 
 figma.showUI(__html__, { width: 460, height: 720, themeColors: true });
 
@@ -10,6 +12,8 @@ const TRIMBOX = /^trim\s*box$/i;
 type UIMessage =
   | { type: 'create-frame'; paper: string; landscape: boolean; bleed: number; size?: {w: number; h: number; name: string} }
   | { type: 'ready' }
+  | { type: 'book-read' | 'book-link' | 'book-update' }
+  | { type: 'book-create'; name: string; off: string[] }
   | { type: 'export-pdf'; press: boolean }
   | { type: 'export'; options: BuildOptions }
   | { type: 'save-settings'; settings: unknown }
@@ -18,14 +22,9 @@ type UIMessage =
 import { RELEASES, SITE } from './links';
 
 function selectedFrames(): ExportFrame[] {
-  return figma.currentPage.selection.filter(
+  return readingOrder(figma.currentPage.selection.filter(
     (n): n is ExportFrame => n.type === 'FRAME' || n.type === 'COMPONENT' || n.type === 'INSTANCE',
-  ).sort((a, b) => {
-    const left = a.absoluteBoundingBox;
-    const right = b.absoluteBoundingBox;
-    if (!left || !right) return 0;
-    return Math.round(left.y) - Math.round(right.y) || left.x - right.x;
-  });
+  ), (f) => f.absoluteBoundingBox);
 }
 
 
@@ -57,6 +56,16 @@ function postSelection() {
 
 figma.on('selectionchange', postSelection);
 
+/** The UI asks for the document only once its section is open, so other work stays fast. */
+let bookOpen = false;
+function postBook(notice: BookNotice | null) {
+  let book = null;
+  try { book = readBook(); } catch (e) { notice ??= { code: 'error', detail: e instanceof Error ? e.message : String(e) }; }
+  figma.ui.postMessage({ type: 'book', book, notice });
+}
+let bookBusy = false;
+figma.on('currentpagechange', () => { if (bookOpen && !bookBusy) postBook(null); });
+
 let preparedFrames: ExportFrame[] = [];
 
 figma.ui.onmessage = async (msg: UIMessage) => {
@@ -83,6 +92,23 @@ figma.ui.onmessage = async (msg: UIMessage) => {
     figma.currentPage.selection = [frame];
     figma.viewport.scrollAndZoomIntoView([frame]);
     postSelection();
+    return;
+  }
+  if (msg.type === 'book-read' || msg.type === 'book-link' || msg.type === 'book-update' || msg.type === 'book-create') {
+    if (bookBusy) return;
+    bookOpen = bookBusy = true;
+    let notice: BookNotice | null = null;
+    try {
+      if (msg.type === 'book-link') { notice = linkBook(); figma.commitUndo(); }
+      else if (msg.type === 'book-update') notice = await updateBook();
+      else if (msg.type === 'book-create') {
+        notice = await createVersion(msg.name, msg.off, (done, total) => figma.ui.postMessage({ type: 'progress', phase: 'version', done, total }));
+      }
+    } catch (e) {
+      notice = { code: 'error', detail: e instanceof Error ? e.message : String(e) };
+    }
+    bookBusy = false;
+    postBook(notice);
     return;
   }
   if (msg.type === 'ready') {
