@@ -4,7 +4,7 @@ import { build } from 'esbuild';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
 const bundle = await build({entryPoints:['packages/figma-plugin/src/serialize.ts'],bundle:true,write:false,platform:'node',format:'esm'});
-const { serializeSelection, parsePath, splitGlyphs, inkBox } = await import('data:text/javascript;base64,'+Buffer.from(bundle.outputFiles[0].text).toString('base64'));
+const { serializeSelection, parsePath, splitGlyphs, inkBox, autoLineHeight } = await import('data:text/javascript;base64,'+Buffer.from(bundle.outputFiles[0].text).toString('base64'));
 globalThis.figma = {mixed: Symbol(),root:{name:'Regression'},currentPage:{name:'Tests'},loadFontAsync:async()=>{}};
 const options={colorMode:'RGB',trimboxFromSlice:true,bleedMm:0,paperFormat:'auto',ppi:300,embedImages:true};
 const identity=[[1,0,0],[0,1,0]];
@@ -157,15 +157,12 @@ test('an outside stroke on text is a halo behind clean letters', async () => {
   const live = (await serializeSelection([frame([text])], options)).doc.artboards[0].children[0];
   assert.equal(live.strokes[0].weight, 0.4);
 });
-test('editable text carries outlines for missing fonts unless substitution is chosen', async () => {
+test('editable text carries outlines for missing fonts', async () => {
   const text = textNode([['A', ink(0, 0, 0), 'UNDERLINE']], { fillGeometry: [box(1, 2, 4, 8), box(0, 12, 9, 1)].map((data) => ({ data, windingRule: 'NONZERO' })) });
   const live = (await serializeSelection([frame([text])], options)).doc.artboards[0].children[0];
   assert.equal(live.type, 'text');
   assert.deepEqual(live.ink, { x: 1, y: 2, w: 4, h: 8 });
   assert.deepEqual(live.outlines.map((o) => [o.run, JSON.parse(o.geometry).length]), [[0, 1], [0, 1]]);
-  const other = (await serializeSelection([frame([text])], { ...options, missingFont: 'substitute' })).doc.artboards[0].children[0];
-  assert.equal(other.outlines, undefined);
-  assert.deepEqual(other.ink, live.ink);
 });
 test('list markers are written into the text and style ranges move with them', async () => {
   const items = [['Hi\n', 'NONE', 0], ['One\n', 'ORDERED', 1], ['In\n', 'ORDERED', 2], ['Two', 'ORDERED', 1]];
@@ -176,6 +173,15 @@ test('list markers are written into the text and style ranges move with them', a
   assert.equal(live.characters, 'Hi\n1.\tOne\na.\tIn\n2.\tTwo');
   assert.deepEqual(live.runs.map((r) => live.characters.slice(r.start, r.end)), ['Hi\n1.\tOn', 'e\na.\tIn\n2.\tTwo']);
   assert.deepEqual(live.lists.map((l) => l.indent), [0, 15, 30, 15]);
+});
+test('auto line height is read from the baselines of the letters', async () => {
+  const lines = [0, 11, 22, 38].flatMap((y) => [box(0, y, 4, 8), box(6, y, 4, 8), box(12, y, 4, 8.1), box(18, y, 4, 10)]);
+  const same = (x, y) => [x, y];
+  const letters = splitGlyphs({ evenodd: false, subpaths: parsePath(lines.join(' '), same) });
+  assert.equal(autoLineHeight(letters, 9), 11);
+  assert.equal(autoLineHeight(letters.slice(0, 4), 9), undefined);
+  const text = textNode([['Abcd', ink(0, 0, 0)]], { fillGeometry: [{ data: lines.join(' '), windingRule: 'NONZERO' }] });
+  assert.equal((await serializeSelection([frame([text])], options)).doc.artboards[0].children[0].runs[0].lineHeight, 11);
 });
 test('letters split apart only when their boxes are separate, and ink ignores control points', () => {
   const same = (x, y) => [x, y];

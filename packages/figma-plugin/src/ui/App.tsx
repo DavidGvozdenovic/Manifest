@@ -231,6 +231,8 @@ export function App() {
       if (msg.type === 'selection') setSelection(msg);
       else if (msg.type === 'settings') {
         const s = msg.settings ?? {};
+        // Removed option; the 0.1.2 panel would still follow a saved choice and swap fonts.
+        if (s.options) delete (s.options as { missingFont?: unknown }).missingFont;
         setSettings({ ...DEFAULTS, ...s, options: { ...DEFAULTS.options, ...s.options, trimboxFromSlice: true }, locale: s.locale === 'sr' ? 'sr' : s.locale === 'en' ? 'en' : DEFAULTS.locale });
         setLoaded(true);
       } else if (msg.type === 'progress') {
@@ -747,15 +749,14 @@ export function App() {
       <label>
         {tr('text')}
         <select
-          value={options.outlineText ? 'outline' : options.missingFont === 'substitute' ? 'substitute' : 'live'}
-          onChange={(e) => setOption({ outlineText: e.target.value === 'outline', missingFont: e.target.value === 'substitute' ? 'substitute' : 'outline' })}
+          value={options.outlineText ? 'outline' : 'live'}
+          onChange={(e) => setOption({ outlineText: e.target.value === 'outline' })}
         >
           <option value="live">{tr('textLive')}</option>
           <option value="outline">{tr('textOutline')}</option>
-          <option value="substitute">{tr('textSubstitute')}</option>
         </select>
       </label>
-      <div className="hint">{tr(options.outlineText ? 'textOutlineHint' : options.missingFont === 'substitute' ? 'textSubstituteHint' : 'textLiveHint')}</div>
+      <div className="hint">{tr(options.outlineText ? 'textOutlineHint' : 'textLiveHint')}</div>
       <label className="check">
         <input type="checkbox" checked={options.embedImages} onChange={(e) => setOption({ embedImages: e.target.checked })} />
         {tr('embedImages')}

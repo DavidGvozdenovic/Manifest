@@ -779,6 +779,7 @@ var F2A = (function () {
     var para = tf.textRange.paragraphAttributes;
     para.justification = Justification[JUSTIFY[n.alignH] || 'LEFT'];
     para.spaceAfter = n.paragraphSpacing || 0;
+    figmaLineBreaks(para);
 
     for (i = 0; i < runs.length; i++) {
       var run = runs[i];
@@ -832,6 +833,22 @@ var F2A = (function () {
     }
     if (n.ink && !n.textPath && !unavailableFont(n)) alignInk(tf, n);
     return strokeText(container, tf, n);
+  }
+
+  /**
+   * Figma fills each line with full-width spaces and only stretches them when justifying. Illustrator
+   * may also squeeze spaces, weigh whole paragraphs and hyphenate, which moves words to other lines.
+   */
+  function figmaLineBreaks(para) {
+    var rules = [
+      ['hyphenation', false], ['everyLineComposer', false],
+      ['maximumWordSpacing', 1000], ['desiredWordSpacing', 100], ['minimumWordSpacing', 100],
+      ['maximumLetterSpacing', 0], ['desiredLetterSpacing', 0], ['minimumLetterSpacing', 0],
+      ['maximumGlyphScaling', 100], ['desiredGlyphScaling', 100], ['minimumGlyphScaling', 100]
+    ];
+    for (var i = 0; i < rules.length; i++) {
+      try { para[rules[i][0]] = rules[i][1]; } catch (e) {}
+    }
   }
 
   /**
@@ -1285,7 +1302,7 @@ var F2A = (function () {
     } finally {
       app.userInteractionLevel = prevLevel;
     }
-    return { ok: true, created: created, warnings: warnings, builderRevision: '2026-12-27.1' };
+    return { ok: true, created: created, warnings: warnings, builderRevision: '2026-12-27.2' };
   }
 
   // ---------- color preview ----------

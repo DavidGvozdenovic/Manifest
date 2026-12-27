@@ -29,8 +29,6 @@ export interface BuildOptions {
   embedImages: boolean;
   /** Send all text as letter shapes taken from Figma. */
   outlineText?: boolean;
-  /** Editable text whose font Illustrator lacks: keep Figma's letter shapes (default) or use another font. */
-  missingFont?: 'outline' | 'substitute';
 }
 
 export type CMYK = [number, number, number, number];

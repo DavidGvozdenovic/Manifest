@@ -36,7 +36,6 @@ interface Ctx {
   /** Draw every text as Figma's own glyph shapes instead of live type. */
   outlineText: boolean;
   /** Send glyph shapes along with live type, for fonts Illustrator does not have. */
-  outlineFallback: boolean;
 }
 
 type Vec = [number, number];
@@ -414,6 +413,32 @@ function textOutlines(node: TextNode | TextPathNode, segments: readonly TextSegm
   }));
 }
 
+/**
+ * Line height that Figma chose for "Auto", read from the letters: most of them stand on the baseline.
+ * Undefined for a single line or when the result is not the whole number Figma always uses.
+ */
+export function autoLineHeight(letters: readonly IRGeometry[], fontSize: number): number | undefined {
+  const counts = new Map<number, number>();
+  for (const letter of letters) {
+    const box = inkBox([letter]);
+    if (!box) continue;
+    const bottom = Math.round((box.y + box.h) * 50) / 50;
+    counts.set(bottom, (counts.get(bottom) ?? 0) + 1);
+  }
+  const baselines: number[] = [];
+  for (const [y] of [...counts].sort((a, b) => b[1] - a[1])) {
+    if (baselines.every((b) => Math.abs(b - y) >= fontSize * 0.7)) baselines.push(y);
+  }
+  baselines.sort((a, b) => a - b);
+  const steps = new Map<number, number>();
+  baselines.slice(1).forEach((y, i) => {
+    const step = y - baselines[i];
+    if (Math.abs(step - Math.round(step)) <= 0.05) steps.set(Math.round(step), (steps.get(Math.round(step)) ?? 0) + 1);
+  });
+  const best = [...steps].sort((a, b) => b[1] - a[1] || a[0] - b[0])[0];
+  return best && best[0] <= fontSize * 2.5 ? best[0] : undefined;
+}
+
 /** Text drawn as shapes: a group named after the layer, one path per letter. */
 async function outlinedText(node: TextNode | TextPathNode, segments: readonly TextSegment[], ctx: Ctx): Promise<IRNode | null> {
   const outlines = textOutlines(node, segments, transformOf(node), ctx);
@@ -552,6 +577,12 @@ async function serializeText(node: TextNode | TextPathNode, ctx: Ctx): Promise<I
     else ctx.warnings.push(`${label(node)}: missing text path, exported as straight text`);
   }
   const outlines = node.characters.trim() ? textOutlines(node, segments, m, ctx) : [];
+  const letters = outlines.map((o) => splitGlyphs(o.geometry));
+  const upright = Math.abs(m[0][1]) < 1e-6 && Math.abs(m[1][0]) < 1e-6 && m[1][1] > 0;
+  if (upright && runs.length && runs.every((r) => r.lineHeight === null && r.fontSize === runs[0].fontSize)) {
+    const lineHeight = autoLineHeight(outlines.flatMap((o, i) => (o.decoration ? [] : letters[i])), runs[0].fontSize);
+    if (lineHeight) for (const r of runs) r.lineHeight = lineHeight;
+  }
   const text: ReturnType<typeof addListMarkers> = node.type === 'TEXT' ? addListMarkers(node, node.characters, runs) : { characters: node.characters, runs };
   return {
     ...base(node),
@@ -568,7 +599,7 @@ async function serializeText(node: TextNode | TextPathNode, ctx: Ctx): Promise<I
     runs: text.runs,
     strokes: await strokesOf(node, ctx),
     ink: inkBox(outlines.filter((o) => !o.decoration).map((o) => o.geometry)),
-    outlines: ctx.outlineFallback && outlines.length ? outlines.map((o) => ({ run: o.segment, geometry: JSON.stringify(splitGlyphs(o.geometry)) })) : undefined,
+    outlines: outlines.length ? outlines.map((o, i) => ({ run: o.segment, geometry: JSON.stringify(letters[i]) })) : undefined,
   };
 }
 
@@ -920,7 +951,7 @@ export type ExportFrame = FrameNode | ComponentNode | InstanceNode;
 export async function serializeSelection(frames: readonly ExportFrame[], options: BuildOptions, onFrame?: (completed: number) => void): Promise<{ doc: IRDocument; assets: Asset[] }> {
   await loadFontsFor(frames);
   const ctx: Ctx = { ox: 0, oy: 0, warnings: [], assets: new Map(), ppi: options.ppi ?? 300,
-    outlineText: !!options.outlineText, outlineFallback: options.missingFont !== 'substitute' };
+    outlineText: !!options.outlineText };
 
   const artboards: IRArtboard[] = [];
   let offset = 0;
